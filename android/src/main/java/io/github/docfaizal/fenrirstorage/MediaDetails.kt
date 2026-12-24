@@ -62,38 +62,84 @@ internal fun noMediaMarker(root: Path, folder: Path): Path? = generateSequence(f
 internal data class MediaAudit(
     val localImagesVisible: Boolean?,
     val localVideosVisible: Boolean?,
-    val folderImages: Int,
-    val missing: List<StorageEntry>?,
+    val folderMedia: Int,
+    val missing: List<StorageEntry>,
+    val excluded: Int,
+    val unavailable: Int,
     val marker: Path?,
 )
+
+internal data class MediaScanPlan(val paths: List<Path>, val excluded: Int)
+
+internal fun planMediaScan(files: StorageFiles, entries: List<StorageEntry>): MediaScanPlan {
+    val paths = entries.map {
+        val path = files.checked(it.path)
+        require(Files.isRegularFile(path, NOFOLLOW_LINKS)) { "A selected file is unavailable." }
+        path
+    }.distinct()
+    val markers = paths.map { it.parent }.distinct().associateWith { noMediaMarker(files.root, it) }
+    val allowed = paths.filter { markers[it.parent] == null }
+    return MediaScanPlan(allowed, paths.size - allowed.size)
+}
+
+private fun mediaCollection(type: String): Uri = when {
+    type.startsWith("image/") -> MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+    type.startsWith("video/") -> MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+    else -> MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+}
+
+internal fun visibleMediaRows(resolver: ContentResolver, root: Path, paths: List<Path>): Map<Path, Boolean?> {
+    val groups = paths.groupBy { path ->
+        mediaType(path)?.let { mediaCollection(it) } to path.parent
+    }
+    return buildMap {
+        for ((group, members) in groups) {
+            checkCancelled()
+            val (uri, folder) = group
+            val names = uri?.let { collection ->
+                val relative = if (folder == root) "" else root.relativize(folder).toString() + "/"
+                val column = MediaStore.MediaColumns.RELATIVE_PATH
+                val (filter, args) = if (relative.isEmpty()) {
+                    "($column IS NULL OR $column IN (?, ?))" to arrayOf("", "/")
+                } else "$column = ?" to arrayOf(relative)
+                val requested = members.mapTo(HashSet()) { it.fileName.toString() }
+                try {
+                    resolver.query(collection, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME), filter, args, null)
+                        ?.use { cursor ->
+                            buildSet {
+                                while (size < requested.size && cursor.moveToNext()) {
+                                    checkCancelled()
+                                    val name = cursor.getString(0)
+                                    if (name in requested) add(name)
+                                }
+                            }
+                        }
+                } catch (_: SecurityException) {
+                    null
+                } catch (_: IllegalArgumentException) {
+                    null
+                }
+            }
+            for (path in members) put(path, names?.contains(path.fileName.toString()))
+        }
+    }
+}
 
 internal fun auditFolderMedia(resolver: ContentResolver, files: StorageFiles, folder: Path): MediaAudit {
     val images = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
     val videos = MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-    val candidates = files.list(folder).filter { !it.directory && mediaType(it.path)?.startsWith("image/") == true }
-    val relative = if (folder == files.root) "" else files.root.relativize(folder).toString() + "/"
-    val names = runCatching {
-        val column = MediaStore.MediaColumns.RELATIVE_PATH
-        val filter = if (relative.isEmpty()) "($column IS NULL OR $column = ?)" else "$column = ?"
-        resolver.query(images, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME), filter, arrayOf(relative), null)
-            ?.use { cursor ->
-                buildSet {
-                    while (cursor.moveToNext()) {
-                        checkCancelled()
-                        cursor.getString(0)?.let { add(it) }
-                    }
-                }
-            }
-    }.getOrElse { error ->
-        if (error is InterruptedException) throw error
-        null
+    val candidates = files.list(folder).filter { entry ->
+        !entry.directory && mediaType(entry.path)?.let { it.startsWith("image/") || it.startsWith("video/") } == true
     }
+    val marker = noMediaMarker(files.root, folder)
+    val excluded = if (marker != null) candidates.size else 0
+    val rows = if (marker != null) emptyMap() else visibleMediaRows(resolver, files.root, candidates.map { it.path })
     val limit = Bundle().apply { putInt(ContentResolver.QUERY_ARG_LIMIT, 1) }
     fun visible(uri: Uri) = runCatching {
         resolver.query(uri, arrayOf(BaseColumns._ID), limit, null)?.use { it.moveToFirst() }
     }.getOrNull()
     return MediaAudit(visible(images), visible(videos), candidates.size,
-        names?.let { indexed -> candidates.filter { it.name !in indexed } }, noMediaMarker(files.root, folder))
+        candidates.filter { rows[it.path] == false }, excluded, rows.values.count { it == null }, marker)
 }
 
 private fun mediaStoreDetails(resolver: ContentResolver, path: Path): String {

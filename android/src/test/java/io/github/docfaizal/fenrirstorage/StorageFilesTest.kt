@@ -90,4 +90,16 @@ class StorageFilesTest {
         val marker = Files.createFile(root.resolve("DCIM/.nomedia"))
         assertEquals(marker, noMediaMarker(root, folder))
     }
+
+    @Test fun scanPlanSkipsExcludedMediaAndDeduplicatesTargets() {
+        val root = temporary.newFolder().toPath()
+        val visible = Files.createFile(root.resolve("sample.jpg"))
+        val excludedFolder = Files.createDirectories(root.resolve("Hidden/Nested"))
+        Files.createFile(excludedFolder.parent.resolve(".nomedia"))
+        val excluded = Files.createFile(excludedFolder.resolve("sample.jpg"))
+        val entries = listOf(visible, excluded, visible).map { StorageEntry(it, false) }
+        val plan = planMediaScan(StorageFiles(root), entries)
+        assertEquals(listOf(visible), plan.paths)
+        assertEquals(1, plan.excluded)
+    }
 }

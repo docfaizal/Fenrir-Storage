@@ -7,14 +7,22 @@ import android.content.Intent
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Bundle
+import android.os.CancellationSignal
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.os.StatFs
 import android.provider.MediaStore
 import android.provider.Settings
+import android.text.Editable
+import android.text.InputFilter
+import android.text.TextWatcher
+import android.text.format.DateFormat
 import android.text.format.Formatter
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
+import android.view.WindowManager
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckedTextView
@@ -23,14 +31,14 @@ import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.TextView
-import java.nio.file.Files
-import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
+import java.util.Date
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : Activity() {
     private val worker = Executors.newSingleThreadExecutor()
+    private val handler = Handler(Looper.getMainLooper())
     private val files by lazy { StorageFiles(Environment.getExternalStorageDirectory().toPath().normalize()) }
     private val index by lazy { StorageIndex(applicationContext, files.root) }
     private val rootReader by lazy { RootReader(cacheDir, files.root) }
@@ -43,6 +51,7 @@ class MainActivity : Activity() {
     private lateinit var status: TextView
     private lateinit var actionBar: LinearLayout
     private lateinit var browser: ArrayAdapter<StorageEntry>
+    private var searchDialog: AlertDialog? = null
     private val selected = linkedSetOf<StorageEntry>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -102,6 +111,8 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        searchDialog?.dismiss()
+        handler.removeCallbacksAndMessages(null)
         worker.shutdownNow()
         super.onDestroy()
     }
@@ -152,8 +163,8 @@ class MainActivity : Activity() {
         addAction("Storage", ::diagnostics)
         addAction(if (rootMode) "Root on" else "Root off", ::toggleRoot)
         if (!rootMode && Environment.isExternalStorageManager()) {
+            addAction("Search", ::search)
             addAction("Media", ::auditMedia)
-            addAction("Index", ::indexMenu)
         }
     }
 
@@ -212,7 +223,10 @@ class MainActivity : Activity() {
         val destination = current
         val action = if (move) "Move" else "Copy"
         confirm("$action ${entries.size} selected items?", "Destination  $destination") {
-            work("$action in progress…", { files.transfer(entries, destination, move) }) {
+            work("$action in progress…", {
+                index.markChanged()
+                files.transfer(entries, destination, move)
+            }) {
                 clipboard = null
                 browse(destination)
             }
@@ -226,7 +240,10 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this).setTitle("Rename").setView(input).setNegativeButton("Cancel", null)
             .setPositiveButton("Rename") { _, _ ->
                 val name = input.text.toString()
-                work("Renaming…", { files.rename(entry, name) }) { browse(target) }
+                work("Renaming…", {
+                    index.markChanged()
+                    files.rename(entry, name)
+                }) { browse(target) }
             }.show()
     }
 
@@ -234,7 +251,10 @@ class MainActivity : Activity() {
         val entries = selected.toList()
         val target = current
         confirm("Permanently delete ${entries.size} items?", preview(entries)) {
-            work("Deleting selected items…", { files.delete(entries) }) { browse(target) }
+            work("Deleting selected items…", {
+                index.markChanged()
+                files.delete(entries)
+            }) { browse(target) }
         }
     }
 
@@ -254,24 +274,64 @@ class MainActivity : Activity() {
             message("Rescan files", "Select between 1 and 512 image, video or audio files.")
             return
         }
-        confirm("Rescan ${entries.size} media files?", preview(entries)) {
-            work("Checking selected paths…", {
-                entries.map {
-                    val path = files.checked(it.path)
-                    require(Files.isRegularFile(path, NOFOLLOW_LINKS)) { "A selected file is unavailable." }
-                    path.toString()
-                }.toTypedArray()
-            }) { paths ->
-                val completed = AtomicInteger()
-                val indexed = AtomicInteger()
-                status.text = "Scanning selected media…"
-                MediaScannerConnection.scanFile(this, paths, null) { _, uri ->
-                    if (uri != null) indexed.incrementAndGet()
-                    if (completed.incrementAndGet() == paths.size) runOnUiThread {
-                        if (!isDestroyed) status.text = "MediaStore accepted ${indexed.get()} of ${paths.size} files."
+        confirm("Rescan ${entries.size} media files?", preview(entries) + "\n\nFiles excluded by .nomedia will be skipped.") {
+            work("Checking selected paths…", { planMediaScan(files, entries) }, ::scanMedia)
+        }
+    }
+
+    private fun scanMedia(plan: MediaScanPlan) {
+        if (plan.paths.isEmpty()) {
+            message("Media scan", "All ${plan.excluded} selected files are excluded by .nomedia.")
+            return
+        }
+        busy = true
+        refreshActions()
+        status.text = "Scanning selected media…"
+        val completed = AtomicInteger()
+        val accepted = AtomicInteger()
+        var verifying = false
+        fun verify() {
+            if (verifying || isDestroyed || isFinishing) return
+            verifying = true
+            status.text = "Checking MediaStore after scan…"
+            worker.execute {
+                val result = runCatching { visibleMediaRows(contentResolver, files.root, plan.paths) }
+                runOnUiThread {
+                    if (isDestroyed || isFinishing) return@runOnUiThread
+                    busy = false
+                    refreshActions()
+                    val visible = result.getOrNull()?.values?.count { it == true }
+                    status.text = if (visible != null) "MediaStore shows $visible of ${plan.paths.size} scanned files."
+                    else "MediaStore verification unavailable."
+                    val detail = buildString {
+                        appendLine(status.text)
+                        appendLine("Scanner returned a row for ${accepted.get()} of ${plan.paths.size} files.")
+                        if (completed.get() < plan.paths.size) appendLine("Some scanner responses are still pending.")
+                        result.getOrNull()?.values?.count { it == false }?.takeIf { it > 0 }
+                            ?.let { appendLine("Still missing a visible row · $it") }
+                        result.getOrNull()?.values?.count { it == null }?.takeIf { it > 0 }
+                            ?.let { appendLine("Visibility could not be checked · $it") }
+                        if (plan.excluded > 0) appendLine("Skipped due to .nomedia · ${plan.excluded}")
                     }
+                    message("Media scan result", detail)
                 }
             }
+        }
+        val timeout = Runnable { verify() }
+        handler.postDelayed(timeout, 60_000)
+        try {
+            MediaScannerConnection.scanFile(this, plan.paths.map(Path::toString).toTypedArray(), null) { _, uri ->
+                if (uri != null) accepted.incrementAndGet()
+                if (completed.incrementAndGet() == plan.paths.size) runOnUiThread {
+                    handler.removeCallbacks(timeout)
+                    verify()
+                }
+            }
+        } catch (error: RuntimeException) {
+            handler.removeCallbacks(timeout)
+            busy = false
+            refreshActions()
+            status.text = error.message ?: "Media scanner unavailable."
         }
     }
 
@@ -286,16 +346,18 @@ class MainActivity : Activity() {
             val detail = buildString {
                 appendLine("Primary storage images  ${visibility(report.localImagesVisible)}")
                 appendLine("Primary storage videos  ${visibility(report.localVideosVisible)}")
-                appendLine("Recognized images in this folder  ${report.folderImages}")
-                appendLine("Images with no visible MediaStore row  ${report.missing?.size ?: "unavailable"}")
+                appendLine("Recognized images and videos in this folder  ${report.folderMedia}")
+                appendLine("Missing a visible MediaStore row  ${report.missing.size}")
+                if (report.unavailable > 0) appendLine("Visibility could not be checked  ${report.unavailable}")
+                if (report.excluded > 0) appendLine("Excluded by .nomedia  ${report.excluded}")
                 report.marker?.let { appendLine(".nomedia  ${files.root.relativize(it)}") }
                 appendLine()
-                append("Open the system picker to check its contents or settings to see the selected cloud provider.")
+                append("Open the system picker to check what appears there, or check its cloud provider settings.")
             }
             val dialog = AlertDialog.Builder(this).setTitle("Media and photo picker diagnostics").setMessage(detail)
                 .setNegativeButton("Open picker") { _, _ -> openPicker(settings = false) }
                 .setNeutralButton("Cloud settings") { _, _ -> openPicker(settings = true) }
-            if (report.marker == null && !report.missing.isNullOrEmpty()) {
+            if (report.missing.isNotEmpty()) {
                 dialog.setPositiveButton("Review missing") { _, _ -> reviewMissing(report.missing) }
             }
             dialog.show()
@@ -306,7 +368,7 @@ class MainActivity : Activity() {
     private fun openPicker(settings: Boolean) {
         try {
             if (settings) startActivity(Intent(MediaStore.ACTION_PICK_IMAGES_SETTINGS))
-            else startActivityForResult(Intent(MediaStore.ACTION_PICK_IMAGES).setType("image/*"), 1)
+            else startActivityForResult(Intent(MediaStore.ACTION_PICK_IMAGES), 1)
         } catch (_: ActivityNotFoundException) {
             message("Photo picker", "This Android build does not expose that screen.")
         } catch (_: SecurityException) {
@@ -317,7 +379,7 @@ class MainActivity : Activity() {
     private fun reviewMissing(missing: List<StorageEntry>) {
         val visible = missing.take(512)
         val choices = BooleanArray(visible.size)
-        AlertDialog.Builder(this).setTitle("Images without a visible row · up to 512")
+        AlertDialog.Builder(this).setTitle("Missing MediaStore rows · up to 512")
             .setMultiChoiceItems(visible.map { it.name }.toTypedArray(), choices) { _, item, checked ->
                 choices[item] = checked
             }.setNegativeButton("Cancel", null)
@@ -325,32 +387,115 @@ class MainActivity : Activity() {
             .show()
     }
 
-    private fun indexMenu() {
-        AlertDialog.Builder(this).setTitle("Local name index")
-            .setItems(arrayOf("Search by name prefix", "Build or refresh index")) { _, choice ->
-                if (choice == 0) search() else confirm("Refresh the local index?",
-                    "Fenrir will scan accessible names in shared storage once on this device.") {
-                    work("Indexing file names…", index::rebuild) { (count, skipped) ->
-                        status.text = "Indexed $count names · $skipped inaccessible paths"
-                    }
-                }
-            }.show()
+    private fun refreshIndex() {
+        confirm("Refresh the local index?",
+            "Fenrir will scan accessible names and paths in shared storage once on this device.") {
+            work("Indexing files…", index::rebuild) { (count, skipped) ->
+                status.text = "Indexed $count names · $skipped inaccessible paths"
+                search()
+            }
+        }
     }
 
     private fun search() {
-        val input = EditText(this).apply { hint = "Start of a name"; setSingleLine(true) }
-        AlertDialog.Builder(this).setTitle("Search index").setView(input).setNegativeButton("Cancel", null)
-            .setPositiveButton("Search") { _, _ ->
-                val text = input.text.toString()
-                work("Searching local index…", { index.find(text) }) { matches ->
-                    if (matches.isEmpty()) message("Search index", "No matching names.")
-                    else AlertDialog.Builder(this).setTitle("Matches · up to 200")
-                        .setItems(matches.map { files.root.relativize(it.path).toString() }.toTypedArray()) { _, pos ->
-                            val entry = matches[pos]
-                            if (entry.directory) browse(entry.path) else inspect(entry)
-                        }.show()
+        val snapshot = index.snapshot()
+        val input = EditText(this).apply {
+            hint = "Name or relative path"
+            setSingleLine(true)
+            filters = arrayOf(InputFilter.LengthFilter(256))
+            isEnabled = snapshot != null
+        }
+        val info = TextView(this).apply {
+            text = when {
+                snapshot == null -> "Refresh the index to start searching."
+                snapshot.builtAt == 0L -> "Refresh the index for current path matching."
+                snapshot.possiblyStale -> "Files changed. Refresh the index for current results."
+                else -> {
+                    val indexed = DateFormat.getMediumDateFormat(context).format(Date(snapshot.builtAt))
+                    "Indexed $indexed · Refresh after file changes"
                 }
-            }.show()
+            }
+        }
+        val count = TextView(this)
+        val rows = ArrayAdapter<String>(this, android.R.layout.simple_list_item_1)
+        val list = ListView(this).apply { adapter = rows }
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val margin = (16 * resources.displayMetrics.density).toInt()
+            setPadding(margin, 0, margin, 0)
+            addView(input)
+            addView(info)
+            addView(count)
+            val height = minOf(resources.displayMetrics.heightPixels / 3,
+                (320 * resources.displayMetrics.density).toInt())
+            addView(list, LinearLayout.LayoutParams(-1, height))
+        }
+        val dialog = AlertDialog.Builder(this).setTitle("Search index").setView(body)
+            .setNegativeButton("Close", null)
+            .setNeutralButton("Refresh index") { _, _ -> refreshIndex() }
+            .create()
+        searchDialog = dialog
+        var scheduled: Runnable? = null
+        var request: CancellationSignal? = null
+        var matches = emptyList<StorageEntry>()
+
+        fun cancelSearch() {
+            scheduled?.let { handler.removeCallbacks(it) }
+            scheduled = null
+            request?.cancel()
+            request = null
+        }
+
+        dialog.setOnDismissListener {
+            cancelSearch()
+            searchDialog = null
+        }
+        list.setOnItemClickListener { _, _, position, _ ->
+            matches.getOrNull(position)?.let { entry ->
+                dialog.dismiss()
+                if (entry.directory) browse(entry.path) else inspect(entry)
+            }
+        }
+        input.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(text: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(text: CharSequence?, start: Int, before: Int, count: Int) = Unit
+
+            override fun afterTextChanged(editable: Editable?) {
+                cancelSearch()
+                matches = emptyList()
+                rows.clear()
+                val text = editable?.toString().orEmpty()
+                if (text.isBlank()) {
+                    count.text = ""
+                    return
+                }
+                val signal = CancellationSignal()
+                request = signal
+                count.text = "Searching…"
+                scheduled = Runnable {
+                    worker.execute {
+                        val result = runCatching { index.find(text, signal) }
+                        runOnUiThread {
+                            if (!dialog.isShowing || request !== signal) return@runOnUiThread
+                            result.onSuccess {
+                                matches = it.entries
+                                rows.addAll(matches.map { entry -> files.root.relativize(entry.path).toString() })
+                                count.text = when {
+                                    it.truncated -> "First $SEARCH_RESULT_LIMIT matches · Refine the search"
+                                    matches.isEmpty() -> "No matches"
+                                    else -> "${matches.size} matches"
+                                }
+                            }.onFailure { count.text = it.message ?: "Index search failed." }
+                        }
+                    }
+                }.also { handler.postDelayed(it, 90) }
+            }
+        })
+        if (snapshot != null) {
+            input.requestFocus()
+            dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE)
+        }
+        dialog.show()
     }
 
     private fun <T> work(label: String, action: () -> T, completed: (T) -> Unit) {
