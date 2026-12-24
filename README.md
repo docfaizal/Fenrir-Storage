@@ -55,6 +55,7 @@ The two printed hashes should match. To test direct mode, use a fresh backup and
 - **Root off** requests optional read-only root browsing for primary shared storage. Root details show mode, numeric ownership and SELinux context where available.
 - **Index** builds or refreshes a local name-prefix index when requested. Search uses the last completed snapshot. It can include stale entries until the next refresh.
 - **Details** shows file timestamps and available EXIF and MediaStore dates. **Rescan** previews the selected media files before requesting a MediaStore scan.
+- **Media** compares the current folder's image files with visible MediaStore rows, flags inherited .nomedia exclusions and opens the system photo picker or its cloud provider settings. Review missing rows and choose specific files before requesting a scan.
 
 ## Continue with any coding agent
 

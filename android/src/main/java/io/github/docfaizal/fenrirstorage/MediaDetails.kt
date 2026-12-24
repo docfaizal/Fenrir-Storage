@@ -2,7 +2,12 @@ package io.github.docfaizal.fenrirstorage
 
 import android.content.ContentResolver
 import android.media.ExifInterface
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.os.Bundle
+import android.provider.BaseColumns
 import android.provider.MediaStore
+import android.system.Os
 import android.webkit.MimeTypeMap
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
@@ -20,23 +25,75 @@ internal fun mediaType(path: Path): String? {
 internal fun mediaDetails(resolver: ContentResolver, files: StorageFiles, entry: StorageEntry): String {
     val path = files.checked(entry.path)
     val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
-    val suppressed = generateSequence(if (attrs.isDirectory) path else path.parent) { it.parent }
-        .takeWhile { it.startsWith(files.root) }
-        .firstOrNull { Files.isRegularFile(it.resolve(".nomedia"), NOFOLLOW_LINKS) }
+    val marker = noMediaMarker(files.root, if (attrs.isDirectory) path else path.parent)
+    val permissions = Os.lstat(path.toString())
+    val type = if (attrs.isRegularFile) mediaType(path) else null
     return buildString {
         appendLine(path)
         if (attrs.isRegularFile) appendLine("Size  ${attrs.size()} bytes")
         appendLine("File modified  ${attrs.lastModifiedTime()}")
         appendLine("Readable  ${Files.isReadable(path)} · Writable  ${Files.isWritable(path)}")
-        if (suppressed != null) appendLine(".nomedia  $suppressed")
-        if (attrs.isRegularFile && mediaType(path)?.startsWith("image/") == true) {
+        appendLine("Mode  ${(permissions.st_mode and 0xfff).toString(8)} · uid ${permissions.st_uid} · gid ${permissions.st_gid}")
+        if (marker != null) appendLine(".nomedia  $marker")
+        if (type?.startsWith("image/") == true) {
             val captured = runCatching {
                 ExifInterface(path.toString()).getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)
             }.getOrNull()
             appendLine("EXIF capture  ${captured ?: "unavailable"}")
         }
-        if (attrs.isRegularFile && mediaType(path) != null) append(mediaStoreDetails(resolver, path))
+        if (type?.startsWith("video/") == true) {
+            val date = runCatching {
+                MediaMetadataRetriever().use {
+                    it.setDataSource(path.toString())
+                    it.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DATE)
+                }
+            }.getOrNull()
+            appendLine("Embedded video date  ${date ?: "unavailable"}")
+        }
+        if (type != null) append(mediaStoreDetails(resolver, path))
     }
+}
+
+internal fun noMediaMarker(root: Path, folder: Path): Path? = generateSequence(folder) { it.parent }
+    .takeWhile { it.startsWith(root) }
+    .map { it.resolve(".nomedia") }
+    .firstOrNull { Files.isRegularFile(it, NOFOLLOW_LINKS) }
+
+internal data class MediaAudit(
+    val localImagesVisible: Boolean?,
+    val localVideosVisible: Boolean?,
+    val folderImages: Int,
+    val missing: List<StorageEntry>?,
+    val marker: Path?,
+)
+
+internal fun auditFolderMedia(resolver: ContentResolver, files: StorageFiles, folder: Path): MediaAudit {
+    val images = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+    val videos = MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+    val candidates = files.list(folder).filter { !it.directory && mediaType(it.path)?.startsWith("image/") == true }
+    val relative = if (folder == files.root) "" else files.root.relativize(folder).toString() + "/"
+    val names = runCatching {
+        val column = MediaStore.MediaColumns.RELATIVE_PATH
+        val filter = if (relative.isEmpty()) "($column IS NULL OR $column = ?)" else "$column = ?"
+        resolver.query(images, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME), filter, arrayOf(relative), null)
+            ?.use { cursor ->
+                buildSet {
+                    while (cursor.moveToNext()) {
+                        checkCancelled()
+                        cursor.getString(0)?.let { add(it) }
+                    }
+                }
+            }
+    }.getOrElse { error ->
+        if (error is InterruptedException) throw error
+        null
+    }
+    val limit = Bundle().apply { putInt(ContentResolver.QUERY_ARG_LIMIT, 1) }
+    fun visible(uri: Uri) = runCatching {
+        resolver.query(uri, arrayOf(BaseColumns._ID), limit, null)?.use { it.moveToFirst() }
+    }.getOrNull()
+    return MediaAudit(visible(images), visible(videos), candidates.size,
+        names?.let { indexed -> candidates.filter { it.name !in indexed } }, noMediaMarker(files.root, folder))
 }
 
 private fun mediaStoreDetails(resolver: ContentResolver, path: Path): String {

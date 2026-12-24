@@ -2,12 +2,14 @@ package io.github.docfaizal.fenrirstorage
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
 import android.os.StatFs
+import android.provider.MediaStore
 import android.provider.Settings
 import android.text.format.Formatter
 import android.view.View
@@ -149,7 +151,10 @@ class MainActivity : Activity() {
         if (!Environment.isExternalStorageManager() && !rootMode) addAction("Allow storage", ::requestStorage)
         addAction("Storage", ::diagnostics)
         addAction(if (rootMode) "Root on" else "Root off", ::toggleRoot)
-        if (!rootMode && Environment.isExternalStorageManager()) addAction("Index", ::indexMenu)
+        if (!rootMode && Environment.isExternalStorageManager()) {
+            addAction("Media", ::auditMedia)
+            addAction("Index", ::indexMenu)
+        }
     }
 
     private fun addAction(label: String, action: () -> Unit) {
@@ -241,7 +246,10 @@ class MainActivity : Activity() {
     }
 
     private fun rescan() {
-        val entries = selected.filter { !it.directory && mediaType(it.path) != null }
+        rescan(selected.filter { !it.directory && mediaType(it.path) != null })
+    }
+
+    private fun rescan(entries: List<StorageEntry>) {
         if (entries.isEmpty() || entries.size > 512) {
             message("Rescan files", "Select between 1 and 512 image, video or audio files.")
             return
@@ -265,6 +273,56 @@ class MainActivity : Activity() {
                 }
             }
         }
+    }
+
+    private fun auditMedia() {
+        val folder = current
+        work("Checking local media…", { auditFolderMedia(contentResolver, files, folder) }) { report ->
+            fun visibility(value: Boolean?) = when (value) {
+                true -> "visible"
+                false -> "no visible rows"
+                null -> "unavailable"
+            }
+            val detail = buildString {
+                appendLine("Primary storage images  ${visibility(report.localImagesVisible)}")
+                appendLine("Primary storage videos  ${visibility(report.localVideosVisible)}")
+                appendLine("Recognized images in this folder  ${report.folderImages}")
+                appendLine("Images with no visible MediaStore row  ${report.missing?.size ?: "unavailable"}")
+                report.marker?.let { appendLine(".nomedia  ${files.root.relativize(it)}") }
+                appendLine()
+                append("Open the system picker to check its contents or settings to see the selected cloud provider.")
+            }
+            val dialog = AlertDialog.Builder(this).setTitle("Media and photo picker diagnostics").setMessage(detail)
+                .setNegativeButton("Open picker") { _, _ -> openPicker(settings = false) }
+                .setNeutralButton("Cloud settings") { _, _ -> openPicker(settings = true) }
+            if (report.marker == null && !report.missing.isNullOrEmpty()) {
+                dialog.setPositiveButton("Review missing") { _, _ -> reviewMissing(report.missing) }
+            }
+            dialog.show()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun openPicker(settings: Boolean) {
+        try {
+            if (settings) startActivity(Intent(MediaStore.ACTION_PICK_IMAGES_SETTINGS))
+            else startActivityForResult(Intent(MediaStore.ACTION_PICK_IMAGES).setType("image/*"), 1)
+        } catch (_: ActivityNotFoundException) {
+            message("Photo picker", "This Android build does not expose that screen.")
+        } catch (_: SecurityException) {
+            message("Photo picker", "Android denied access to that screen.")
+        }
+    }
+
+    private fun reviewMissing(missing: List<StorageEntry>) {
+        val visible = missing.take(512)
+        val choices = BooleanArray(visible.size)
+        AlertDialog.Builder(this).setTitle("Images without a visible row · up to 512")
+            .setMultiChoiceItems(visible.map { it.name }.toTypedArray(), choices) { _, item, checked ->
+                choices[item] = checked
+            }.setNegativeButton("Cancel", null)
+            .setPositiveButton("Preview scan") { _, _ -> rescan(visible.filterIndexed { index, _ -> choices[index] }) }
+            .show()
     }
 
     private fun indexMenu() {

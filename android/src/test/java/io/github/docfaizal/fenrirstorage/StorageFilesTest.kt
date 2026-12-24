@@ -6,6 +6,7 @@ import java.time.Instant
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -79,5 +80,14 @@ class StorageFilesTest {
         assertThrows(IllegalArgumentException::class.java) {
             StorageFiles(root).checked(link.resolve("file.txt"))
         }
+    }
+
+    @Test fun findsNoMediaMarkerOnlyWithinTheSelectedStorageRoot() {
+        val root = temporary.newFolder().toPath()
+        val folder = Files.createDirectories(root.resolve("DCIM/Camera"))
+        Files.createFile(root.parent.resolve(".nomedia"))
+        assertNull(noMediaMarker(root, folder))
+        val marker = Files.createFile(root.resolve("DCIM/.nomedia"))
+        assertEquals(marker, noMediaMarker(root, folder))
     }
 }
