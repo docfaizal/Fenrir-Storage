@@ -1,0 +1,83 @@
+package io.github.docfaizal.fenrirstorage
+
+import java.nio.file.Files
+import java.nio.file.attribute.FileTime
+import java.time.Instant
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class StorageFilesTest {
+    @get:Rule val temporary = TemporaryFolder()
+
+    @Test fun copyPreservesHierarchyBytesAndModificationTime() {
+        val root = temporary.newFolder().toPath()
+        val source = Files.createDirectory(root.resolve("source"))
+        val empty = Files.createDirectory(source.resolve("empty"))
+        val destination = Files.createDirectory(root.resolve("destination"))
+        val original = source.resolve("image.jpg")
+        val bytes = ByteArray(750_000) { it.toByte() }
+        val stamp = FileTime.from(Instant.parse("2025-09-07T08:09:10.123456789Z"))
+        Files.write(original, bytes)
+        Files.setLastModifiedTime(original, stamp)
+        Files.setLastModifiedTime(empty, stamp)
+        Files.setLastModifiedTime(source, stamp)
+
+        StorageFiles(root).transfer(listOf(StorageEntry(source, true)), destination, move = false)
+
+        val copy = destination.resolve("source/image.jpg")
+        assertArrayEquals(bytes, Files.readAllBytes(copy))
+        assertTrue(Files.isDirectory(destination.resolve("source/empty")))
+        assertEquals(Files.getLastModifiedTime(original), Files.getLastModifiedTime(copy))
+        assertEquals(Files.getLastModifiedTime(source), Files.getLastModifiedTime(copy.parent))
+        assertEquals(Files.getLastModifiedTime(empty), Files.getLastModifiedTime(copy.parent.resolve("empty")))
+    }
+
+    @Test fun protectsExistingTargetsAndOutsidePaths() {
+        val root = temporary.newFolder().toPath()
+        val destination = Files.createDirectory(root.resolve("destination"))
+        val source = Files.writeString(root.resolve("a.txt"), "source")
+        val target = Files.writeString(destination.resolve("a.txt"), "existing")
+        val files = StorageFiles(root)
+
+        assertThrows(IllegalArgumentException::class.java) {
+            files.transfer(listOf(StorageEntry(source, false)), destination, move = true)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            files.rename(StorageEntry(source, false), "../escape")
+        }
+        assertThrows(IllegalArgumentException::class.java) { files.checked(root.resolve("../outside")) }
+        assertEquals("existing", Files.readString(target))
+        assertEquals("source", Files.readString(source))
+    }
+
+    @Test fun movesRenamesAndDeletesOnlySelectedFixtures() {
+        val root = temporary.newFolder().toPath()
+        val source = Files.writeString(root.resolve("a.txt"), "fixture")
+        val other = Files.writeString(root.resolve("b.txt"), "keep")
+        val destination = Files.createDirectory(root.resolve("destination"))
+        val files = StorageFiles(root)
+        files.transfer(listOf(StorageEntry(source, false)), destination, move = true)
+        assertFalse(Files.exists(source))
+        files.rename(StorageEntry(destination.resolve("a.txt"), false), "renamed.txt")
+        val renamed = destination.resolve("renamed.txt")
+        assertEquals("fixture", Files.readString(renamed))
+        files.delete(listOf(StorageEntry(renamed, false)))
+        assertFalse(Files.exists(renamed))
+        assertEquals("keep", Files.readString(other))
+    }
+
+    @Test fun refusesSymbolicLinkTraversal() {
+        val root = temporary.newFolder().toPath()
+        val outside = temporary.newFolder().toPath()
+        val link = Files.createSymbolicLink(root.resolve("outside"), outside)
+        assertThrows(IllegalArgumentException::class.java) {
+            StorageFiles(root).checked(link.resolve("file.txt"))
+        }
+    }
+}
