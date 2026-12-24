@@ -1,4 +1,4 @@
-package org.example.agenttemplate
+package io.github.docfaizal.fenrirstorage
 
 import android.app.Activity
 import android.os.Bundle

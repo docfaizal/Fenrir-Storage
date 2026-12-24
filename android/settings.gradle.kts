@@ -14,4 +14,4 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "agent-android"
+rootProject.name = "fenrir-android"

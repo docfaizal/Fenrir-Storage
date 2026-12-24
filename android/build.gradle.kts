@@ -6,12 +6,12 @@ plugins {
 }
 
 android {
-    namespace = "org.example.agenttemplate"
+    namespace = "io.github.docfaizal.fenrirstorage"
     compileSdk = 36
     buildToolsVersion = "35.0.0"
 
     defaultConfig {
-        applicationId = "org.example.agenttemplate"
+        applicationId = "io.github.docfaizal.fenrirstorage"
         minSdk = 35
         targetSdk = 36
         versionCode = 1
