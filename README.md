@@ -2,7 +2,7 @@
 
 A lightweight, high-performance, root-aware Android file management, migration, metadata preservation and storage repair toolkit.
 
-The current code is a Kotlin Android smoke app and a Python 3.12 CLI smoke package. See [STATUS.md](STATUS.md) for development progress.
+See [STATUS.md](STATUS.md) for the current CLI and Android build results.
 
 ## Intended capabilities
 
@@ -13,12 +13,40 @@ The current code is a Kotlin Android smoke app and a Python 3.12 CLI smoke packa
 
 The reference setup is a POCO X7 Pro with Dimensity 8400 Ultra, UFS 4.0, USB 2.0 and HyperOS on Android 15 or newer, paired with a Windows 11 laptop. KernelSU root is optional where available.
 
-## Build and try the smoke projects
+## Build and install
 
 - Run **Android APK** or **Python CLI** from [GitHub Actions](https://github.com/docfaizal/Fenrir-Storage/actions). The Android job compiles, lints and checks the debug APK signature. Python jobs test the installed wheel on Windows and Ubuntu.
 - Download the debug APK or Python wheel from **Artifacts** in a run. Extract the archive before using the artifact.
-- In an active Python virtual environment, run **python -m pip install ./desktop** from the repository root, or install the downloaded wheel with pip. Run **fenrir-storage --version** to check the installation.
+- In an active Python virtual environment, run **python -m pip install ./desktop** from the repository root, or install the downloaded wheel with pip. Run **fenrir-storage doctor** to check ADB.
 - Clone or open this same GitHub repository on another computer or smartphone. Read AGENTS.md and STATUS.md before making changes.
+
+## Transfer engine
+
+Each selected folder gets its own uncompressed TAR and JSON manifest. Keep both files together. TAR streams through ADB without local extraction. Direct mode uses uncompressed ADB pull and push and temporarily materializes the selected files on the computer. Hybrid mode uses direct mode for Shifter, ROM Shifter and FrostBackup paths and TAR elsewhere. Supply **--direct-select** to set different relative prefixes.
+
+**--resume** reuses verified backup archives and restarts an interrupted folder. During restore it accepts matching files from an earlier run. Restore verifies the archives before writing, stages data under the chosen destination, checks the staged files against their SHA-256 hashes and publishes with overwrite protection. Use **--dry-run** to preview selections, **--verify-source** for an independent device-side source hash and **--verify-restored** for a second read of the published files. Use **--overwrite** only for deliberate replacement.
+
+Root is optional for TAR backup from primary shared storage. Restoration uses the ordinary ADB shell. File SHA-256 verification covers embedded EXIF, XMP and video metadata. The manifest records filesystem modification timestamps at the precision returned by Android. **--media-store** records source dates separately when the shell can read them. Filesystem creation dates, MediaStore DATE_ADDED and OEM Gallery records depend on the destination system.
+
+### Isolated USB or wireless test on Windows
+
+Select the POCO serial from **adb devices**. For wireless debugging, pair and connect through ADB first, then use the connected IP:port as the serial.
+
+~~~powershell
+$serial = '<serial from adb devices>'
+$fixture = 'Download/Fenrir-test-' + [guid]::NewGuid().ToString('N')
+$source = "$fixture/Source/Camera"
+$destination = "$fixture/Restored"
+$backup = Join-Path $PWD ('fenrir-backup-' + [guid]::NewGuid().ToString('N'))
+adb -s $serial shell "mkdir -p '/storage/emulated/0/$source' '/storage/emulated/0/$destination' && printf 'Fenrir fixture\n' > '/storage/emulated/0/$source/sample.txt'"
+fenrir-storage backup --serial $serial --output $backup --select $source --verify-source
+fenrir-storage verify --output $backup
+fenrir-storage restore --serial $serial --output $backup --select $source --destination $destination --dry-run
+fenrir-storage restore --serial $serial --output $backup --select $source --destination $destination --verify-restored
+adb -s $serial shell "sha256sum '/storage/emulated/0/$source/sample.txt' '/storage/emulated/0/$destination/$source/sample.txt'"
+~~~
+
+The two printed hashes should match. To test direct mode, use a fresh backup and destination and add **--mode direct** to backup and restore.
 
 ## Continue with any coding agent
 
