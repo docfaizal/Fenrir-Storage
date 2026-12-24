@@ -96,7 +96,7 @@ internal fun visibleMediaRows(resolver: ContentResolver, root: Path, paths: List
         for ((group, members) in groups) {
             checkCancelled()
             val (uri, folder) = group
-            val names = uri?.let { collection ->
+            val names: Set<String>? = uri?.let { collection ->
                 val relative = if (folder == root) "" else root.relativize(folder).toString() + "/"
                 val column = MediaStore.MediaColumns.RELATIVE_PATH
                 val (filter, args) = if (relative.isEmpty()) {
@@ -106,11 +106,11 @@ internal fun visibleMediaRows(resolver: ContentResolver, root: Path, paths: List
                 try {
                     resolver.query(collection, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME), filter, args, null)
                         ?.use { cursor ->
-                            buildSet {
+                            buildSet<String> {
                                 while (size < requested.size && cursor.moveToNext()) {
                                     checkCancelled()
                                     val name = cursor.getString(0)
-                                    if (name in requested) add(name)
+                                    if (name != null && name in requested) add(name)
                                 }
                             }
                         }
