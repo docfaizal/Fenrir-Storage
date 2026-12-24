@@ -15,7 +15,7 @@ The reference setup is a POCO X7 Pro with Dimensity 8400 Ultra, UFS 4.0, USB 2.0
 
 ## Build and install
 
-- Run **Android APK** or **Python CLI** from [GitHub Actions](https://github.com/docfaizal/Fenrir-Storage/actions). The Android job compiles, lints and checks the debug APK signature. Python jobs test the installed wheel on Windows and Ubuntu.
+- Run **Android APK** or **Python CLI** from [GitHub Actions](https://github.com/docfaizal/Fenrir-Storage/actions). The Android job compiles, runs filesystem unit tests, lints and checks the debug APK signature. Python jobs test the installed wheel on Windows and Ubuntu.
 - Download the debug APK or Python wheel from **Artifacts** in a run. Extract the archive before using the artifact.
 - In an active Python virtual environment, run **python -m pip install ./desktop** from the repository root, or install the downloaded wheel with pip. Run **fenrir-storage doctor** to check ADB.
 - Clone or open this same GitHub repository on another computer or smartphone. Read AGENTS.md and STATUS.md before making changes.
@@ -47,6 +47,14 @@ adb -s $serial shell "sha256sum '/storage/emulated/0/$source/sample.txt' '/stora
 ~~~
 
 The two printed hashes should match. To test direct mode, use a fresh backup and destination and add **--mode direct** to backup and restore.
+
+## Android app
+
+- **Allow storage** opens Android's all-files access setting. Long-press an item to start selecting, tap more items to extend the selection, and choose an action above the file list.
+- **Copy** and **Move** stage a selection. Browse to the destination and tap **Paste** to preview and confirm. Copies preserve modification times. Existing destination files are protected.
+- **Root off** requests optional read-only root browsing for primary shared storage. Root details show mode, numeric ownership and SELinux context where available.
+- **Index** builds or refreshes a local name-prefix index when requested. Search uses the last completed snapshot. It can include stale entries until the next refresh.
+- **Details** shows file timestamps and available EXIF and MediaStore dates. **Rescan** previews the selected media files before requesting a MediaStore scan.
 
 ## Continue with any coding agent
 
