@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path, PureWindowsPath
 
+from .jobs import check_cancelled
+
 BUF = 1024 * 1024
 NS = 1_000_000_000
 MAX_ENTRIES = 250_000
@@ -62,7 +64,15 @@ def filename(path):
 
 def digest(path):
     with path.open("rb") as source:
-        return hashlib.file_digest(source, "sha256").hexdigest()
+        return stream_hash(source)
+
+
+def stream_hash(source):
+    checksum = hashlib.sha256()
+    while block := source.read(BUF):
+        check_cancelled()
+        checksum.update(block)
+    return checksum.hexdigest()
 
 
 def check_tree(entries, selected):
@@ -85,6 +95,7 @@ def inspect_archive(path, selected, hash_files=False):
     entries = {}
     with path.open("rb") as source, tarfile.open(fileobj=source, mode="r:") as archive:
         for member in archive:
+            check_cancelled()
             name = relpath(member.name)
             if name in entries or len(entries) >= MAX_ENTRIES:
                 raise Failure(f"Duplicate TAR path or entry limit exceeded: {name!r}")
@@ -93,7 +104,7 @@ def inspect_archive(path, selected, hash_files=False):
             checksum = None
             if member.isreg() and hash_files:
                 with archive.extractfile(member) as payload:
-                    checksum = hashlib.file_digest(payload, "sha256").hexdigest()
+                    checksum = stream_hash(payload)
             mtime = int(Decimal(str(member.pax_headers.get("mtime", member.mtime))) * NS)
             entries[name] = Entry(member.isdir(), member.size, mtime, checksum)
         source.seek(archive.offset)
@@ -224,6 +235,7 @@ def copy_selection(source, entries, *, tar=None, directory=None):
 
     with tarfile.open(source, "r:") as archive:
         for member in archive:
+            check_cancelled()
             name = relpath(member.name)
             if name not in entries:
                 continue

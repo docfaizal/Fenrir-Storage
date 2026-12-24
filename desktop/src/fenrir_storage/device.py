@@ -14,7 +14,9 @@ from datetime import datetime, timezone
 from itertools import batched
 from pathlib import Path
 
+from . import adb_shell
 from .archive import BUF, MAX_ENTRIES, NS, Entry, Failure, check_tree, copy_selection, parents, relpath
+from .jobs import active_job, check_cancelled, finish_cleanup, interruptible, report
 
 BASE = "/storage/emulated/0"
 ROOT_BASE = "/data/media/0"
@@ -25,7 +27,12 @@ def progress(label, count, start, total, final=False):
     rate = count / max(time.monotonic() - start, 0.001)
     eta = f" | ETA {max(total - count, 0) / rate:.0f}s" if rate and total else ""
     amount = f" / {total / 1e6:,.1f} MB" if total else ""
-    print(f"\r{label}: {count / 1e6:,.1f} MB{amount} | {rate / 1e6:,.1f} MB/s{eta}",
+    message = f"{label}: {count / 1e6:,.1f} MB{amount} | {rate / 1e6:,.1f} MB/s{eta}"
+    job = active_job()
+    if job:
+        job.notify("progress", (message, count / total if total else None))
+        return
+    print(f"\r{message}",
           end="\n" if final else "", file=sys.stderr, flush=True)
 
 
@@ -36,6 +43,7 @@ class TransferWriter:
         self.count = 0
 
     def write(self, block):
+        check_cancelled()
         count = self.output.write(block)
         self.count += count
         if time.monotonic() - self.last >= 0.5:
@@ -52,11 +60,20 @@ def error_text(data):
 
 
 def run(command, *, data=None, timeout=60, strict_stderr=False):
-    result = subprocess.run(command, input=data, stdin=subprocess.DEVNULL if data is None else None,
-                            capture_output=True, timeout=timeout)
-    if result.returncode or (strict_stderr and result.stderr):
-        raise Failure(error_text(result.stderr) or f"ADB exited with status {result.returncode}")
-    return result.stdout
+    check_cancelled()
+    stdin = subprocess.DEVNULL if data is None else subprocess.PIPE
+    with subprocess.Popen(command, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+        try:
+            with interruptible(process.kill):
+                stdout, stderr = process.communicate(data, timeout=timeout)
+        except BaseException:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=10)
+            raise
+        if process.returncode or (strict_stderr and stderr):
+            raise Failure(error_text(stderr) or f"ADB exited with status {process.returncode}")
+        return stdout
 
 
 def read_name(stream):
@@ -105,13 +122,34 @@ class Device:
         if not self.serial or self.serial == "unknown":
             raise Failure("No authorized device. Check adb devices.")
         self.cmd = [args.adb, "-s", self.serial]
+        self.drop_to_shell = False
         if b"shell_v2" not in run(self.cmd + ["features"]).replace(b",", b" ").split():
             raise Failure("ADB shell_v2 required. Update Android Platform Tools.")
         if args.root and self.capture("id -u", root=True).strip() != b"0":
             raise Failure("Root unavailable. Authorize su or omit --root.")
+        if getattr(args, "as_shell", False):
+            self.drop_to_shell = self.capture("id -u").strip() == b"0"
+            try:
+                uid = self.capture("id -u").strip()
+            except Failure as exc:
+                raise Failure("Cannot drop to shell UID 2000 using KernelSU's no-new-privileges mode.") from exc
+            if uid != b"2000":
+                raise Failure("Shared-storage TAR writes require a verified shell UID of 2000.")
+
+    def remote(self, command, root=False):
+        if root:
+            return "su -c " + q(command)
+        if self.drop_to_shell:
+            return "su --ksu-no-new-privs 2000 -c " + q(command)
+        return command
 
     def shell(self, command, root=False):
-        return [*self.cmd, "shell", "-T", "su -c " + q(command) if root else command]
+        return [*self.cmd, "shell", "-T", self.remote(command, root)]
+
+    def binary_stream(self, command, *, root=False, write=False):
+        if os.name == "nt":
+            return adb_shell.stream(self.serial, self.remote(command, root), write=write)
+        return self.stream(self.shell(command, root), write=write)
 
     def capture(self, command, root=False):
         return run(self.shell(command, root), strict_stderr=True)
@@ -127,10 +165,11 @@ class Device:
                                        stdout=subprocess.DEVNULL if write else subprocess.PIPE,
                                        stderr=errors, bufsize=BUF)
             try:
-                yield process.stdin if write else process.stdout
-                if write:
-                    process.stdin.close()
-                status = process.wait(timeout=60)
+                with interruptible(process.kill):
+                    yield process.stdin if write else process.stdout
+                    if write:
+                        process.stdin.close()
+                    status = process.wait(timeout=60)
                 errors.seek(0)
                 message = error_text(errors.read(16384))
                 if status or (remote and message):
@@ -149,14 +188,21 @@ class Device:
                             pass
 
     def list_dirs(self, prefix, root):
+        for name in self.child_folders(prefix, root):
+            report(name)
+
+    def child_folders(self, prefix, root=False):
         base = ROOT_BASE if root else BASE
         if prefix:
             self.capture(check_dirs(base, [*parents(prefix), prefix]), root)
             base += "/" + prefix
-        value = self.capture(f"cd {q(base)} && find . -mindepth 1 -maxdepth 1 -type d -print0", root)
-        for path in sorted(value.decode().split("\0")):
-            if path:
-                print((prefix + "/" if prefix else "") + relpath(path))
+        command = f"cd {q(base)} && find . -mindepth 1 -maxdepth 1 -type d -print0"
+        with self.binary_stream(command, root=root) as source:
+            value = source.read(8 * BUF + 1)
+            if len(value) > 8 * BUF:
+                raise Failure("The folder listing exceeds the transfer browser limit.")
+        return sorted((prefix + "/" if prefix else "") + relpath(path)
+                      for path in value.decode().split("\0") if path)
 
     def inventory(self, base, selected, root=False):
         # Each find batch emits NUL-terminated names followed by stat lines in the same order.
@@ -164,7 +210,7 @@ class Device:
         command = (f"{check_dirs(base, [*parents(selected), selected])}\ncd {q(base)} || exit 41\n"
                    f"find {q('./' + selected)} -exec sh -c {q(batch)} sh {{}} +")
         entries = {}
-        with self.stream(self.shell(command, root)) as source:
+        with self.binary_stream(command, root=root) as source:
             for line in iter(lambda: source.readline(32), b""):
                 count = int(line)
                 if not 0 < count <= MAX_ENTRIES - len(entries):
@@ -180,7 +226,7 @@ class Device:
     def tar_backup(self, base, selected, root, target, inventory):
         total = 1024 + sum(512 + (item.size + 511) // 512 * 512 for item in inventory.values())
         command = f"tar -cf - -C {q(base)} {q('./' + selected)}"
-        with target.open("xb") as output, self.stream(self.shell(command, root)) as source:
+        with target.open("xb") as output, self.binary_stream(command, root=root) as source:
             writer = TransferWriter(output, "TAR backup", total)
             for block in iter(lambda: source.read(BUF), b""):
                 writer.write(block)
@@ -191,15 +237,22 @@ class Device:
     def direct(self, operation, source, target):
         flags = ["-a", "-Z"] if operation == "pull" else ["-Z"]
         command = [*self.cmd, operation, *flags, str(source), str(target)]
-        process = subprocess.Popen(command, stdin=subprocess.DEVNULL)
-        try:
-            if process.wait():
-                raise Failure(f"ADB {operation} failed.")
-        except BaseException:
-            if process.poll() is None:
-                process.kill()
-                process.wait(timeout=10)
-            raise
+        check_cancelled()
+        captured = active_job() is not None
+        with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE if captured else None,
+                              stderr=subprocess.STDOUT if captured else None) as process:
+            try:
+                with interruptible(process.kill):
+                    if captured:
+                        for line in process.stdout:
+                            report(error_text(line))
+                    if process.wait():
+                        raise Failure(f"ADB {operation} failed.")
+            except BaseException:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=10)
+                raise
 
     def hashes(self, base, entries, root=False):
         names = (name for name, item in entries.items() if not item.directory)
@@ -240,22 +293,28 @@ class Device:
             yield value
         finally:
             try:
-                self.capture(f"rm -rf -- {q(value)}")
+                with finish_cleanup():
+                    self.capture(f"rm -rf -- {q(value)}")
             except (Failure, OSError, subprocess.TimeoutExpired):
-                print("Could not clean Fenrir's staging directory.", file=sys.stderr)
+                report("Could not clean Fenrir's staging directory.", error=True)
 
     def tar_restore(self, source, target, entries):
+        self.tar_to_stage(target, entries, lambda archive: copy_selection(source, entries, tar=archive))
+
+    def tar_to_stage(self, target, entries, write):
         total = 10240 + sum(
             1536 + (item.size + 511) // 512 * 512 for item in entries.values()
         )
         command = f"tar -xof - -C {q(target)}"
-        with self.stream(self.shell(command), write=True) as output:
+        with self.binary_stream(command, write=True) as output:
             writer = TransferWriter(output, "TAR restore", total)
             with tarfile.open(fileobj=writer, mode="w|", bufsize=BUF) as archive:
-                copy_selection(source, entries, tar=archive)
+                write(archive)
         writer.finish()
 
     def direct_restore(self, source, target, entries):
+        if self.drop_to_shell:
+            raise Failure("A rooted ADB daemon cannot do non-root direct push. Use TAR mode.")
         with tempfile.TemporaryDirectory(prefix="fenrir-push-") as tmp:
             local = Path(tmp)
             copy_selection(source, entries, directory=local)
@@ -270,13 +329,15 @@ class Device:
         for group in batched(sorted(directories), 64):
             self.script([
                 f"p={q(base + '/' + name)}; "
-                'if [ -L "$p" ] || { [ -e "$p" ] && [ ! -d "$p" ]; }; then exit 43; fi'
+                'if [ -L "$p" ] || { [ -e "$p" ] && [ ! -d "$p" ]; }; then '
+                'printf "Destination folder is blocked: %s\\n" "$p" >&2; exit 43; fi'
                 for name in group
             ])
         for group in batched((name for name, item in entries.items() if not item.directory), 64):
             allowed = ' || [ -f "$p" ]' if overwrite or resume else ""
-            self.script([f"p={q(base + '/' + name)}; test ! -L \"$p\"; "
-                         f'{{ [ ! -e "$p" ]{allowed}; }} || exit 44'
+            self.script([f"p={q(base + '/' + name)}; "
+                         f'if [ -L "$p" ] || ! {{ [ ! -e "$p" ]{allowed}; }}; then '
+                         'printf "Destination file is protected: %s\\n" "$p" >&2; exit 44; fi'
                          for name in group])
         return sorted(directories)
 
@@ -329,6 +390,4 @@ class Device:
                                 f"src={q(stage + '/' + name)}; dst={q(base + '/' + name)}; "
                                 f'test ! -L "$dst"; {action}')
             self.script(commands)
-        stamped_dirs = {name: entries[name] for name in reversed(created) if name in entries}
-        self.stamp(base, stamped_dirs)
-        self.verify_times(base, file_entries | stamped_dirs)
+        return {name: entries[name] for name in reversed(created) if name in entries}

@@ -163,3 +163,27 @@ class SimulatedAdbTests(unittest.TestCase):
         (destination / "DCIM").symlink_to(elsewhere, target_is_directory=True)
         self.invoke("restore", "--destination", "restore", "--overwrite", status=1)
         self.assertEqual(list(elsewhere.iterdir()), [])
+
+    def test_push_selected_local_folders_and_protect_existing_files(self):
+        first = self.tmp / "local" / "First" / "nested" / "binary.bin"
+        second = self.tmp / "local" / "Second" / "media.jpg"
+        for source, data in ((first, bytes(range(256)) * 4097), (second, b"Exif\0\0synthetic")):
+            source.parent.mkdir(parents=True)
+            source.write_bytes(data)
+            os.utime(source, ns=(FIXED_TIME, FIXED_TIME))
+        for mode in ("tar", "direct"):
+            with self.subTest(mode=mode):
+                destination = self.shared / mode
+                destination.mkdir()
+                args = ["push", "--adb", str(self.adb), "--serial", "127.0.0.1:5555", "--mode", mode,
+                        "--source", str(first.parents[1]), str(second.parent), "--destination", mode,
+                        "--verify-restored"]
+                with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                    self.assertEqual(main([*args, "--dry-run"]), 0)
+                    self.assertEqual(list(destination.iterdir()), [])
+                    self.assertEqual(main(args), 0)
+                    self.assertEqual(main(args), 1)
+                for source in (first, second):
+                    restored = destination / source.relative_to(self.tmp / "local")
+                    self.assertEqual(digest(source), digest(restored))
+                    self.assertEqual(source.stat().st_mtime_ns, restored.stat().st_mtime_ns)

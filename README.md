@@ -20,13 +20,22 @@ The reference setup is a POCO X7 Pro with Dimensity 8400 Ultra, UFS 4.0, USB 2.0
 - In an active Python virtual environment, run **python -m pip install ./desktop** from the repository root, or install the downloaded wheel with pip. Run **fenrir-storage doctor** to check ADB.
 - Clone or open this same GitHub repository on another computer or smartphone. Read AGENTS.md and STATUS.md before making changes.
 
+## Windows transfer workspace
+
+Run **fenrir-storage gui** or launch **fenrir-storage-gui** from the installed Python environment. The window uses Tk from the Windows Python installation and works with an authorized USB or wireless ADB connection.
+
+- **Backup** copies selected phone folders into independent TAR archives and manifests in a Windows backup folder.
+- **Push** sends selected ordinary Windows folders to an existing phone folder. **Restore** uses archives already in the backup catalog.
+- Preview the source and destination before starting. Select TAR or direct transfer for Push, or TAR, direct or hybrid for archive workflows. This window runs one foreground transfer at a time.
+- On a phone with a rooted KernelSU ADB daemon, select **Shell UID** to explicitly drop remote commands to UID 2000 for TAR Push or Restore inside shared storage. Standard writes keep their non-root guard.
+
 ## Transfer engine
 
 Each selected folder gets its own uncompressed TAR and JSON manifest. Keep both files together. TAR streams through ADB without local extraction. Direct mode uses uncompressed ADB pull and push and temporarily materializes the selected files on the computer. Hybrid mode uses direct mode for Shifter, ROM Shifter and FrostBackup paths and TAR elsewhere. Supply **--direct-select** to set different relative prefixes.
 
 **--resume** reuses verified backup archives and restarts an interrupted folder. During restore it accepts matching files from an earlier run. Restore verifies the archives before writing, stages data under the chosen destination, checks the staged files against their SHA-256 hashes and publishes with overwrite protection. Use **--dry-run** to preview selections, **--verify-source** for an independent device-side source hash and **--verify-restored** for a second read of the published files. Use **--overwrite** only for deliberate replacement.
 
-Root is optional for TAR backup from primary shared storage. Restoration uses the ordinary ADB shell. File SHA-256 verification covers embedded EXIF, XMP and video metadata. The manifest records filesystem modification timestamps at the precision returned by Android. **--media-store** records source dates separately when the shell can read them. Filesystem creation dates, MediaStore DATE_ADDED and OEM Gallery records depend on the destination system.
+Root is optional for TAR backup from primary shared storage. Restoration uses the ordinary ADB shell by default. **--as-shell** explicitly requests UID 2000 for shared-storage TAR writes under a supported rooted KernelSU daemon. File SHA-256 verification covers embedded EXIF, XMP and video metadata. Fenrir applies final-path modification times after integrity checks. **--media-store** records source dates separately when the shell can read them. Filesystem creation dates, MediaStore DATE_ADDED and OEM Gallery records depend on the destination system.
 
 ### Isolated USB or wireless test on Windows
 
@@ -53,9 +62,9 @@ The two printed hashes should match. To test direct mode, use a fresh backup and
 - **Allow storage** opens Android's all-files access setting. Long-press an item to start selecting, tap more items to extend the selection, and choose an action above the file list.
 - **Copy** and **Move** stage a selection. Browse to the destination and tap **Paste** to preview and confirm. Copies set modification times at the destination's supported precision. Existing destination files are protected.
 - **Root off** requests optional read-only root browsing for primary shared storage. Root details show mode, numeric ownership and SELinux context where available.
-- **Index** builds or refreshes a local name-prefix index when requested. Search uses the last completed snapshot. It can include stale entries until the next refresh.
+- **Index** builds or refreshes a local index when requested. **Search** looks up filenames and paths as you type. It uses the last completed snapshot and flags when changes may have made it stale.
 - **Details** shows file timestamps and available EXIF and MediaStore dates. **Rescan** previews the selected media files before requesting a MediaStore scan.
-- **Media** compares the current folder's image files with visible MediaStore rows, flags inherited .nomedia exclusions and opens the system photo picker or its cloud provider settings. Review missing rows and choose specific files before requesting a scan.
+- **Media** compares the current folder's images and videos with visible MediaStore rows, flags inherited .nomedia exclusions and opens the system photo picker or its cloud provider settings. Review missing rows and choose specific files before requesting a scan. Fenrir checks which rows are visible after the scan completes.
 
 ## Continue with any coding agent
 

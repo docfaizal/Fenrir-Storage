@@ -12,6 +12,7 @@ from .archive import (
     relpath, selections, verify_archive, within,
 )
 from .device import BASE, ROOT_BASE
+from .jobs import check_cancelled, report
 
 
 @contextmanager
@@ -59,6 +60,7 @@ def backup(args, device):
             raise Failure("Backup set belongs to a different ADB serial. Use a new directory.")
         selections([meta["selected"] for meta in prior] + selected)
         for name in selected:
+            check_cancelled()
             backup_selection(args, device, folder, base, name, transport(args.mode, name, prefixes))
 
 
@@ -82,7 +84,7 @@ def backup_selection(args, device, folder, base, name, mode):
         entries = verify_archive(path, previous, args.verify_source)
         if args.verify_source:
             device.hashes(base, entries, args.root)
-        print(f"Reused verified archive {path.name}")
+        report(f"Reused verified archive {path.name}")
         return
     if args.resume:
         for work in (part, pending):
@@ -90,7 +92,7 @@ def backup_selection(args, device, folder, base, name, mode):
     elif part.exists() or pending.exists():
         raise Failure("Interrupted backup found. Retry with --resume.")
 
-    print(f"Backing up {name!r} using {mode.upper()}.", flush=True)
+    report(f"Backing up {name!r} using {mode.upper()}.")
     inventory = device.inventory(base, name, args.root)
     try:
         if mode == "direct":
@@ -111,7 +113,7 @@ def backup_selection(args, device, folder, base, name, mode):
                 media = {"status": "captured", "rows": device.media_store(name)}
             except (Failure, OSError, subprocess.TimeoutExpired):
                 media = {"status": "unavailable"}
-                print("MediaStore dates unavailable to the ADB shell.")
+                report("MediaStore dates unavailable to the ADB shell.")
         if inventory != device.inventory(base, name, args.root):
             raise Failure("Source changed during backup. Retry after writes to the selection stop.")
         data = manifest(part, name, device.serial, args.root, mode, inventory, media)
@@ -126,7 +128,7 @@ def backup_selection(args, device, folder, base, name, mode):
             raise Failure("An archive appeared during backup.")
         part.replace(path)
         pending.replace(meta)
-        print(f"Saved {path.name} ({data['counts']['files']:,} files).")
+        report(f"Saved {path.name} ({data['counts']['files']:,} files).")
     finally:
         # Keep a pending manifest if the archive was published before interruption.
         part.unlink(missing_ok=True)
@@ -178,10 +180,21 @@ def read_plan(args, hash_files):
 def show_backup(args):
     if args.action == "catalog":
         for data, path, roots in selected_archives(Path(args.output), args.select):
-            print(f"{', '.join(roots)} | {data['counts']['files']:,} files | {path.name}")
+            report(f"{', '.join(roots)} | {data['counts']['files']:,} files | {path.name}")
     else:
         for _, root, picked in read_plan(args, False):
-            print(f"Verified {root!r}: {counts(picked)['files']:,} files.")
+            report(f"Verified {root!r}: {counts(picked)['files']:,} files.")
+
+
+def verify_and_publish(device, stage, base, entries, directories, overwrite, resume, verify_restored):
+    device.hashes(stage, entries)
+    created = device.publish(stage, base, entries, directories, overwrite, resume)
+    if verify_restored:
+        device.hashes(base, entries)
+    files = {name: item for name, item in entries.items() if not item.directory}
+    timestamps = files | created
+    device.stamp(base, timestamps)
+    device.verify_times(base, timestamps)
 
 
 def restore(args, device):
@@ -193,21 +206,18 @@ def restore(args, device):
             mode = transport(args.mode, root, prefixes)
             if mode == "direct":
                 portable(entries)
-            print(f"{root!r}: {counts(entries)['files']:,} files via {mode.upper()}.")
+            report(f"{root!r}: {counts(entries)['files']:,} files via {mode.upper()}.")
         if args.dry_run:
             return
         prepared = [device.prepare(base, entries, args.overwrite, args.resume) for _, _, entries in plan]
         for (path, root, entries), directories in zip(plan, prepared, strict=True):
+            check_cancelled()
             mode = transport(args.mode, root, prefixes)
             with device.stage(base) as stage:
                 if mode == "tar":
                     device.tar_restore(path, stage, entries)
                 else:
                     device.direct_restore(path, stage, entries)
-                files = {name: item for name, item in entries.items() if not item.directory}
-                device.stamp(stage, files)
-                device.hashes(stage, entries)
-                device.publish(stage, base, entries, directories, args.overwrite, args.resume)
-                if args.verify_restored:
-                    device.hashes(base, entries)
-            print(f"Restored and verified {root!r}.")
+                verify_and_publish(device, stage, base, entries, directories, args.overwrite, args.resume,
+                                   args.verify_restored)
+            report(f"Restored and verified {root!r}.")
