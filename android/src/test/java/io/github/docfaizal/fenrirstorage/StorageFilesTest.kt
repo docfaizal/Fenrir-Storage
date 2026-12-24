@@ -41,8 +41,8 @@ class StorageFilesTest {
     @Test fun protectsExistingTargetsAndOutsidePaths() {
         val root = temporary.newFolder().toPath()
         val destination = Files.createDirectory(root.resolve("destination"))
-        val source = Files.writeString(root.resolve("a.txt"), "source")
-        val target = Files.writeString(destination.resolve("a.txt"), "existing")
+        val source = root.resolve("a.txt").also { it.toFile().writeText("source") }
+        val target = destination.resolve("a.txt").also { it.toFile().writeText("existing") }
         val files = StorageFiles(root)
 
         assertThrows(IllegalArgumentException::class.java) {
@@ -52,24 +52,24 @@ class StorageFilesTest {
             files.rename(StorageEntry(source, false), "../escape")
         }
         assertThrows(IllegalArgumentException::class.java) { files.checked(root.resolve("../outside")) }
-        assertEquals("existing", Files.readString(target))
-        assertEquals("source", Files.readString(source))
+        assertEquals("existing", target.toFile().readText())
+        assertEquals("source", source.toFile().readText())
     }
 
     @Test fun movesRenamesAndDeletesOnlySelectedFixtures() {
         val root = temporary.newFolder().toPath()
-        val source = Files.writeString(root.resolve("a.txt"), "fixture")
-        val other = Files.writeString(root.resolve("b.txt"), "keep")
+        val source = root.resolve("a.txt").also { it.toFile().writeText("fixture") }
+        val other = root.resolve("b.txt").also { it.toFile().writeText("keep") }
         val destination = Files.createDirectory(root.resolve("destination"))
         val files = StorageFiles(root)
         files.transfer(listOf(StorageEntry(source, false)), destination, move = true)
         assertFalse(Files.exists(source))
         files.rename(StorageEntry(destination.resolve("a.txt"), false), "renamed.txt")
         val renamed = destination.resolve("renamed.txt")
-        assertEquals("fixture", Files.readString(renamed))
+        assertEquals("fixture", renamed.toFile().readText())
         files.delete(listOf(StorageEntry(renamed, false)))
         assertFalse(Files.exists(renamed))
-        assertEquals("keep", Files.readString(other))
+        assertEquals("keep", other.toFile().readText())
     }
 
     @Test fun refusesSymbolicLinkTraversal() {
