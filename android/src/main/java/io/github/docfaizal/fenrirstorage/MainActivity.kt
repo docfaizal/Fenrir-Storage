@@ -1,535 +1,418 @@
 package io.github.docfaizal.fenrirstorage
 
-import android.app.Activity
-import android.app.AlertDialog
 import android.content.ActivityNotFoundException
 import android.content.Intent
-import android.media.MediaScannerConnection
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
-import android.os.CancellationSignal
 import android.os.Environment
-import android.os.Handler
-import android.os.Looper
-import android.os.StatFs
 import android.provider.MediaStore
 import android.provider.Settings
-import android.text.Editable
-import android.text.InputFilter
-import android.text.TextWatcher
-import android.text.format.DateFormat
-import android.text.format.Formatter
-import android.view.View
-import android.view.ViewGroup
-import android.view.WindowInsets
-import android.view.WindowManager
-import android.widget.ArrayAdapter
-import android.widget.Button
-import android.widget.CheckedTextView
-import android.widget.EditText
-import android.widget.HorizontalScrollView
-import android.widget.LinearLayout
-import android.widget.ListView
-import android.widget.TextView
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
 import java.nio.file.Path
-import java.util.Date
-import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.withContext
 
-class MainActivity : Activity() {
-    private val worker = Executors.newSingleThreadExecutor()
-    private val handler = Handler(Looper.getMainLooper())
-    private val files by lazy { StorageFiles(Environment.getExternalStorageDirectory().toPath().normalize()) }
-    private val index by lazy { StorageIndex(applicationContext, files.root) }
-    private val rootReader by lazy { RootReader(cacheDir, files.root) }
-    private var rootMode = false
-    private var busy = false
-    private var waitingForAccess = false
-    private var clipboard: Pair<List<StorageEntry>, Boolean>? = null
-    private lateinit var current: Path
-    private lateinit var pathLabel: TextView
-    private lateinit var status: TextView
-    private lateinit var actionBar: LinearLayout
-    private lateinit var browser: ArrayAdapter<StorageEntry>
-    private var searchDialog: AlertDialog? = null
-    private val selected = linkedSetOf<StorageEntry>()
+private enum class Section(val title: String) {
+    Home("Fenrir Doctor"),
+    Media("MediaStore"),
+    Picker("Photo Picker"),
+    Dates("Metadata and Dates"),
+    Permissions("Permissions and SELinux"),
+    Cleanup("Storage Cleanup"),
+    Report("Restoration Report"),
+}
 
+private data class Confirmation(val title: String, val text: String, val action: () -> Unit)
+
+class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        current = files.root
-        pathLabel = TextView(this).apply { textSize = 19f; setPadding(16, 14, 16, 6) }
-        status = TextView(this).apply { setPadding(16, 6, 16, 12) }
-        actionBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        browser = object : ArrayAdapter<StorageEntry>(this, android.R.layout.simple_list_item_multiple_choice) {
-            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-                val row = super.getView(position, convertView, parent) as CheckedTextView
-                val entry = requireNotNull(getItem(position))
-                row.text = if (entry.directory) "${entry.name}/" else entry.name
-                row.isChecked = entry in selected
-                return row
+        enableEdgeToEdge()
+        val storage = StorageFiles(Environment.getExternalStorageDirectory().toPath().toAbsolutePath().normalize())
+        setContent {
+            MaterialTheme(colorScheme = darkColorScheme(
+                background = Color.Black,
+                surface = Color(0xff101010),
+                surfaceContainer = Color(0xff171717),
+                surfaceContainerHigh = Color(0xff171717),
+                primary = Color(0xffb9b6ff),
+                onPrimary = Color(0xff211c52),
+                onBackground = Color(0xffeeeeee),
+                onSurface = Color(0xffeeeeee),
+                onSurfaceVariant = Color(0xffadadad),
+            )) {
+                DoctorScreen(storage)
             }
         }
-        val list = ListView(this).apply {
-            adapter = browser
-            setOnItemClickListener { _, _, position, _ ->
-                if (!busy) {
-                    val entry = requireNotNull(browser.getItem(position))
-                    if (selected.isNotEmpty()) toggle(entry)
-                    else if (entry.directory) browse(entry.path) else inspect(entry)
-                }
-            }
-            setOnItemLongClickListener { _, _, position, _ ->
-                if (!busy) toggle(requireNotNull(browser.getItem(position)))
-                true
-            }
-        }
-        val layout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(pathLabel)
-            addView(HorizontalScrollView(context).apply {
-                isHorizontalScrollBarEnabled = false
-                addView(actionBar)
-            })
-            addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
-            addView(status)
-            setOnApplyWindowInsetsListener { view, insets ->
-                val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
-                view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
-                insets
-            }
-        }
-        setContentView(layout)
-        browse(current)
     }
 
-    override fun onResume() {
-        super.onResume()
-        if (waitingForAccess) {
-            waitingForAccess = false
-            if (Environment.isExternalStorageManager()) browse(current)
-        }
-    }
+    @Composable
+    private fun DoctorScreen(files: StorageFiles) {
+        val scope = rememberCoroutineScope()
+        var section by remember { mutableStateOf(Section.Home) }
+        var folder by remember { mutableStateOf("DCIM") }
+        var inspectedPath by remember { mutableStateOf("") }
+        var job by remember { mutableStateOf<Job?>(null) }
+        var busy by remember { mutableStateOf("") }
+        var message by remember { mutableStateOf("") }
+        var detail by remember { mutableStateOf("") }
+        var rootStatus by remember { mutableStateOf("Root unchecked") }
+        var rootReader by remember { mutableStateOf<RootReader?>(null) }
+        var report by remember { mutableStateOf<DoctorReport?>(null) }
+        var scanResults by remember { mutableStateOf("") }
+        var selectedMedia by remember { mutableStateOf(setOf<Path>()) }
+        var restoreManifest by remember { mutableStateOf<RestoreManifest?>(null) }
+        var manifestCheck by remember { mutableStateOf<ManifestCheck?>(null) }
+        var repairResults by remember { mutableStateOf("") }
+        var restoreRoot by remember { mutableStateOf("") }
+        var undo by remember { mutableStateOf<ReversibleRename?>(null) }
+        var confirm by remember { mutableStateOf<Confirmation?>(null) }
+        var refreshStorage by remember { mutableIntStateOf(0) }
+        val hasStorage = remember(refreshStorage) { Environment.isExternalStorageManager() }
 
-    override fun onDestroy() {
-        searchDialog?.dismiss()
-        handler.removeCallbacksAndMessages(null)
-        worker.shutdownNow()
-        super.onDestroy()
-    }
-
-    private fun browse(target: Path) {
-        if (!rootMode && !Environment.isExternalStorageManager()) {
-            pathLabel.text = "Shared storage"
-            status.text = "Grant all-files access to browse, or enable root for read-only browsing."
-            refreshActions()
-            return
-        }
-        val root = rootMode
-        work("Reading folder…", { if (root) rootReader.list(target) else files.list(target) }) { entries ->
-            current = target
-            selected.clear()
-            browser.clear()
-            browser.addAll(entries)
-            pathLabel.text = if (target == files.root) "Shared storage" else files.root.relativize(target).toString()
-            status.text = if (entries.isEmpty()) "Empty folder" else "${entries.size} items"
-            refreshActions()
-        }
-    }
-
-    private fun toggle(entry: StorageEntry) {
-        if (!selected.add(entry)) selected.remove(entry)
-        browser.notifyDataSetChanged()
-        refreshActions()
-    }
-
-    private fun refreshActions() {
-        actionBar.removeAllViews()
-        if (busy) return
-        if (selected.isNotEmpty()) {
-            addAction("Clear") { selected.clear(); browser.notifyDataSetChanged(); refreshActions() }
-            if (selected.size == 1) addAction("Details") { inspect(selected.first()) }
-            if (!rootMode) {
-                addAction("Copy") { chooseTransfer(false) }
-                addAction("Move") { chooseTransfer(true) }
-                if (selected.size == 1) addAction("Rename", ::rename)
-                addAction("Delete", ::delete)
-                addAction("Rescan", ::rescan)
-            }
-            return
-        }
-        if (current != files.root) addAction("Up") { browse(current.parent) }
-        if (!rootMode && clipboard != null) addAction("Paste", ::paste)
-        if (!Environment.isExternalStorageManager() && !rootMode) addAction("Allow storage", ::requestStorage)
-        addAction("Storage", ::diagnostics)
-        addAction(if (rootMode) "Root on" else "Root off", ::toggleRoot)
-        if (!rootMode && Environment.isExternalStorageManager()) {
-            addAction("Search", ::search)
-            addAction("Media", ::auditMedia)
-        }
-    }
-
-    private fun addAction(label: String, action: () -> Unit) {
-        actionBar.addView(Button(this).apply {
-            text = label
-            isAllCaps = false
-            setOnClickListener { action() }
-        })
-    }
-
-    private fun requestStorage() {
-        val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName"))
-        waitingForAccess = true
-        startActivity(intent)
-    }
-
-    private fun toggleRoot() {
-        if (rootMode) {
-            rootMode = false
-            browser.clear()
-            browse(files.root)
-        } else {
-            confirm("Enable root browsing?", "Fenrir will request root to list and inspect files in primary shared storage.") {
-                work("Checking root…", rootReader::check) {
-                    rootMode = true
-                    browse(files.root)
+        fun work(label: String, action: suspend () -> Unit) {
+            if (job?.isActive == true) return
+            message = ""
+            busy = label
+            job = scope.launch {
+                try {
+                    action()
+                } catch (cancelled: CancellationException) {
+                    message = "Operation stopped. Changes already applied remain in place."
+                    throw cancelled
+                } catch (error: Exception) {
+                    message = error.message ?: "The operation could not be completed."
+                } finally {
+                    busy = ""
                 }
             }
         }
-    }
 
-    private fun diagnostics() {
-        val root = rootMode
-        work("Checking storage…", {
-            val block = StatFs(files.root.toString())
-            val available = Formatter.formatFileSize(this, block.availableBytes)
-            val total = Formatter.formatFileSize(this, block.totalBytes)
-            "Available  $available of $total\n" +
-                "Storage state  ${Environment.getExternalStorageState()}\n" +
-                "All-files access  ${Environment.isExternalStorageManager()}\n" +
-                "Root browsing  ${if (root) "read-only" else "off"}"
-        }) { message("Storage diagnostics", it) }
-    }
+        fun selectedPath(): Path = resolveRelative(files, inspectedPath)
+        fun runAudit() = work("Checking selected folder") {
+            require(hasStorage) { "Enable shared-storage access first." }
+            val selection = resolveRelative(files, folder.trimEnd('/'))
+            val result = runInterruptible(Dispatchers.IO) { auditRestore(this@MainActivity, files, selection) }
+            report = result
+            selectedMedia = emptySet()
+            section = Section.Report
+        }
 
-    private fun chooseTransfer(move: Boolean) {
-        clipboard = selected.toList() to move
-        selected.clear()
-        browser.notifyDataSetChanged()
-        status.text = "Open a destination folder and tap Paste."
-        refreshActions()
-    }
-
-    private fun paste() {
-        val (entries, move) = clipboard ?: return
-        val destination = current
-        val action = if (move) "Move" else "Copy"
-        confirm("$action ${entries.size} selected items?", "Destination  $destination") {
-            work("$action in progress…", {
-                index.markChanged()
-                files.transfer(entries, destination, move)
-            }) {
-                clipboard = null
-                browse(destination)
+        val settings = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+            refreshStorage++
+        }
+        val importManifest = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) work("Reading manifest") {
+                val parsed = runInterruptible(Dispatchers.IO) {
+                    requireNotNull(contentResolver.openInputStream(uri)) { "Android could not open this manifest." }
+                        .use(::parseRestoreManifest)
+                }
+                restoreManifest = parsed
+                manifestCheck = null
+                repairResults = ""
             }
         }
-    }
-
-    private fun rename() {
-        val entry = selected.singleOrNull() ?: return
-        val target = current
-        val input = EditText(this).apply { setSingleLine(true); setText(entry.name); selectAll() }
-        AlertDialog.Builder(this).setTitle("Rename").setView(input).setNegativeButton("Cancel", null)
-            .setPositiveButton("Rename") { _, _ ->
-                val name = input.text.toString()
-                work("Renaming…", {
-                    index.markChanged()
-                    files.rename(entry, name)
-                }) { browse(target) }
-            }.show()
-    }
-
-    private fun delete() {
-        val entries = selected.toList()
-        val target = current
-        confirm("Permanently delete ${entries.size} items?", preview(entries)) {
-            work("Deleting selected items…", {
-                index.markChanged()
-                files.delete(entries)
-            }) { browse(target) }
+        val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+            if (uri != null) work("Checking selected media") {
+                detail = runInterruptible(Dispatchers.IO) {
+                    contentResolver.openAssetFileDescriptor(uri, "r")?.use {
+                        "The system picker returned readable media. Size ${if (it.length >= 0) "${it.length} bytes" else "unavailable"}."
+                    } ?: "The system picker returned an item Android could not open."
+                }
+            }
         }
-    }
 
-    private fun inspect(entry: StorageEntry) {
-        val root = rootMode
-        work("Reading metadata…", {
-            if (root) rootReader.details(entry.path) else mediaDetails(contentResolver, files, entry)
-        }) { message(entry.name, it) }
-    }
-
-    private fun rescan() {
-        rescan(selected.filter { !it.directory && mediaType(it.path) != null })
-    }
-
-    private fun rescan(entries: List<StorageEntry>) {
-        if (entries.isEmpty() || entries.size > 512) {
-            message("Rescan files", "Select between 1 and 512 image, video or audio files.")
-            return
+        fun previewScan(paths: Set<Path>) {
+            val preview = paths.sorted()
+            confirm = Confirmation("Rescan selected media",
+                "Ask Android to re-index ${preview.size} file(s) in the audit selection. Embedded dates will stay intact.") {
+                work("Rescanning selected media") {
+                    scanResults = withContext(Dispatchers.IO) { scanSelected(this@MainActivity, files, preview) }.toString()
+                }
+            }
         }
-        confirm("Rescan ${entries.size} media files?", preview(entries) + "\n\nFiles excluded by .nomedia will be skipped.") {
-            work("Checking selected paths…", { planMediaScan(files, entries) }, ::scanMedia)
-        }
-    }
 
-    private fun scanMedia(plan: MediaScanPlan) {
-        if (plan.paths.isEmpty()) {
-            message("Media scan", "All ${plan.excluded} selected files are excluded by .nomedia.")
-            return
-        }
-        busy = true
-        refreshActions()
-        status.text = "Scanning selected media…"
-        val completed = AtomicInteger()
-        val accepted = AtomicInteger()
-        var verifying = false
-        fun verify() {
-            if (verifying || isDestroyed || isFinishing) return
-            verifying = true
-            status.text = "Checking MediaStore after scan…"
-            worker.execute {
-                val result = runCatching { visibleMediaRows(contentResolver, files.root, plan.paths) }
-                runOnUiThread {
-                    if (isDestroyed || isFinishing) return@runOnUiThread
-                    busy = false
-                    refreshActions()
-                    val visible = result.getOrNull()?.values?.count { it == true }
-                    status.text = if (visible != null) "MediaStore shows $visible of ${plan.paths.size} scanned files."
-                    else "MediaStore verification unavailable."
-                    val detail = buildString {
-                        appendLine(status.text)
-                        appendLine("Scanner returned a row for ${accepted.get()} of ${plan.paths.size} files.")
-                        if (completed.get() < plan.paths.size) appendLine("Some scanner responses are still pending.")
-                        result.getOrNull()?.values?.count { it == false }?.takeIf { it > 0 }
-                            ?.let { appendLine("Still missing a visible row · $it") }
-                        result.getOrNull()?.values?.count { it == null }?.takeIf { it > 0 }
-                            ?.let { appendLine("Visibility could not be checked · $it") }
-                        if (plan.excluded > 0) appendLine("Skipped due to .nomedia · ${plan.excluded}")
+        val available = busy.isEmpty()
+        LazyColumn(
+            modifier = Modifier.fillMaxSize().background(Color.Black).safeDrawingPadding().padding(horizontal = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            item {
+                if (section != Section.Home) TextButton(onClick = { section = Section.Home; detail = "" }) { Text("‹ Fenrir Doctor") }
+                Text(section.title, Modifier.padding(top = 8.dp), style = MaterialTheme.typography.headlineSmall)
+            }
+            if (busy.isNotEmpty()) item {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(busy, Modifier.weight(1f))
+                    TextButton(onClick = { job?.cancel() }) { Text("Cancel") }
+                }
+            }
+            if (message.isNotEmpty()) item { Text(message, color = MaterialTheme.colorScheme.error) }
+            if (detail.isNotEmpty()) item { Text(detail, style = MaterialTheme.typography.bodyMedium) }
+            when (section) {
+                Section.Home -> {
+                    item {
+                        Text("${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE}")
+                        Text(rootStatus, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    message("Media scan result", detail)
-                }
-            }
-        }
-        val timeout = Runnable { verify() }
-        handler.postDelayed(timeout, 60_000)
-        try {
-            MediaScannerConnection.scanFile(this, plan.paths.map(Path::toString).toTypedArray(), null) { _, uri ->
-                if (uri != null) accepted.incrementAndGet()
-                if (completed.incrementAndGet() == plan.paths.size) runOnUiThread {
-                    handler.removeCallbacks(timeout)
-                    verify()
-                }
-            }
-        } catch (error: RuntimeException) {
-            handler.removeCallbacks(timeout)
-            busy = false
-            refreshActions()
-            status.text = error.message ?: "Media scanner unavailable."
-        }
-    }
-
-    private fun auditMedia() {
-        val folder = current
-        work("Checking local media…", { auditFolderMedia(contentResolver, files, folder) }) { report ->
-            fun visibility(value: Boolean?) = when (value) {
-                true -> "visible"
-                false -> "no visible rows"
-                null -> "unavailable"
-            }
-            val detail = buildString {
-                appendLine("Primary storage images  ${visibility(report.localImagesVisible)}")
-                appendLine("Primary storage videos  ${visibility(report.localVideosVisible)}")
-                appendLine("Recognized images and videos in this folder  ${report.folderMedia}")
-                appendLine("Missing a visible MediaStore row  ${report.missing.size}")
-                if (report.unavailable > 0) appendLine("Visibility could not be checked  ${report.unavailable}")
-                if (report.excluded > 0) appendLine("Excluded by .nomedia  ${report.excluded}")
-                report.marker?.let { appendLine(".nomedia  ${files.root.relativize(it)}") }
-                appendLine()
-                append("Open the system picker to check what appears there, or check its cloud provider settings.")
-            }
-            val dialog = AlertDialog.Builder(this).setTitle("Media and photo picker diagnostics").setMessage(detail)
-                .setNegativeButton("Open picker") { _, _ -> openPicker(settings = false) }
-                .setNeutralButton("Cloud settings") { _, _ -> openPicker(settings = true) }
-            if (report.missing.isNotEmpty()) {
-                dialog.setPositiveButton("Review missing") { _, _ -> reviewMissing(report.missing) }
-            }
-            dialog.show()
-        }
-    }
-
-    @Suppress("DEPRECATION")
-    private fun openPicker(settings: Boolean) {
-        try {
-            if (settings) startActivity(Intent(MediaStore.ACTION_PICK_IMAGES_SETTINGS))
-            else startActivityForResult(Intent(MediaStore.ACTION_PICK_IMAGES), 1)
-        } catch (_: ActivityNotFoundException) {
-            message("Photo picker", "This Android build does not expose that screen.")
-        } catch (_: SecurityException) {
-            message("Photo picker", "Android denied access to that screen.")
-        }
-    }
-
-    private fun reviewMissing(missing: List<StorageEntry>) {
-        val visible = missing.take(512)
-        val choices = BooleanArray(visible.size)
-        AlertDialog.Builder(this).setTitle("Missing MediaStore rows · up to 512")
-            .setMultiChoiceItems(visible.map { it.name }.toTypedArray(), choices) { _, item, checked ->
-                choices[item] = checked
-            }.setNegativeButton("Cancel", null)
-            .setPositiveButton("Preview scan") { _, _ -> rescan(visible.filterIndexed { index, _ -> choices[index] }) }
-            .show()
-    }
-
-    private fun refreshIndex() {
-        confirm("Refresh the local index?",
-            "Fenrir will scan accessible names and paths in shared storage once on this device.") {
-            work("Indexing files…", index::rebuild) { (count, skipped) ->
-                status.text = "Indexed $count names · $skipped inaccessible paths"
-                search()
-            }
-        }
-    }
-
-    private fun search() {
-        val snapshot = index.snapshot()
-        val input = EditText(this).apply {
-            hint = "Name or relative path"
-            setSingleLine(true)
-            filters = arrayOf(InputFilter.LengthFilter(256))
-            isEnabled = snapshot != null
-        }
-        val info = TextView(this).apply {
-            text = when {
-                snapshot == null -> "Refresh the index to start searching."
-                snapshot.builtAt == 0L -> "Refresh the index for current path matching."
-                snapshot.possiblyStale -> "Files changed. Refresh the index for current results."
-                else -> {
-                    val indexed = DateFormat.getMediumDateFormat(context).format(Date(snapshot.builtAt))
-                    "Indexed $indexed · Refresh after file changes"
-                }
-            }
-        }
-        val count = TextView(this)
-        val rows = ArrayAdapter<String>(this, android.R.layout.simple_list_item_1)
-        val list = ListView(this).apply { adapter = rows }
-        val body = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            val margin = (16 * resources.displayMetrics.density).toInt()
-            setPadding(margin, 0, margin, 0)
-            addView(input)
-            addView(info)
-            addView(count)
-            val height = minOf(resources.displayMetrics.heightPixels / 3,
-                (320 * resources.displayMetrics.density).toInt())
-            addView(list, LinearLayout.LayoutParams(-1, height))
-        }
-        val dialog = AlertDialog.Builder(this).setTitle("Search index").setView(body)
-            .setNegativeButton("Close", null)
-            .setNeutralButton("Refresh index") { _, _ -> refreshIndex() }
-            .create()
-        searchDialog = dialog
-        var scheduled: Runnable? = null
-        var request: CancellationSignal? = null
-        var matches = emptyList<StorageEntry>()
-
-        fun cancelSearch() {
-            scheduled?.let { handler.removeCallbacks(it) }
-            scheduled = null
-            request?.cancel()
-            request = null
-        }
-
-        dialog.setOnDismissListener {
-            cancelSearch()
-            searchDialog = null
-        }
-        list.setOnItemClickListener { _, _, position, _ ->
-            matches.getOrNull(position)?.let { entry ->
-                dialog.dismiss()
-                if (entry.directory) browse(entry.path) else inspect(entry)
-            }
-        }
-        input.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(text: CharSequence?, start: Int, count: Int, after: Int) = Unit
-            override fun onTextChanged(text: CharSequence?, start: Int, before: Int, count: Int) = Unit
-
-            override fun afterTextChanged(editable: Editable?) {
-                cancelSearch()
-                matches = emptyList()
-                rows.clear()
-                val text = editable?.toString().orEmpty()
-                if (text.isBlank()) {
-                    count.text = ""
-                    return
-                }
-                val signal = CancellationSignal()
-                request = signal
-                count.text = "Searching…"
-                scheduled = Runnable {
-                    worker.execute {
-                        val result = runCatching { index.find(text, signal) }
-                        runOnUiThread {
-                            if (!dialog.isShowing || request !== signal) return@runOnUiThread
-                            result.onSuccess {
-                                matches = it.entries
-                                rows.addAll(matches.map { entry -> files.root.relativize(entry.path).toString() })
-                                count.text = when {
-                                    it.truncated -> "First $SEARCH_RESULT_LIMIT matches · Refine the search"
-                                    matches.isEmpty() -> "No matches"
-                                    else -> "${matches.size} matches"
-                                }
-                            }.onFailure { count.text = it.message ?: "Index search failed." }
+                    if (!hasStorage) item {
+                        OutlinedButton(enabled = available, onClick = {
+                            try {
+                                settings.launch(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                    Uri.parse("package:$packageName")))
+                            } catch (_: ActivityNotFoundException) {
+                                message = "Open Android settings and grant Fenrir Doctor all-files access."
+                            }
+                        }) { Text("Enable shared-storage access") }
+                    }
+                    item {
+                        OutlinedTextField(folder, { folder = it }, Modifier.fillMaxWidth(), enabled = available,
+                            label = { Text("Shared-storage folder") }, singleLine = true)
+                        Button(enabled = available && hasStorage, onClick = ::runAudit,
+                            modifier = Modifier.padding(top = 8.dp)) { Text("Run Post-Restore Diagnostics") }
+                    }
+                    items(Section.entries.filter { it != Section.Home }) { item ->
+                        HorizontalDivider()
+                        TextButton(onClick = { section = item; detail = "" }, modifier = Modifier.fillMaxWidth()) {
+                            Text(item.title, modifier = Modifier.fillMaxWidth())
                         }
                     }
-                }.also { handler.postDelayed(it, 90) }
-            }
-        })
-        if (snapshot != null) {
-            input.requestFocus()
-            dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE)
-        }
-        dialog.show()
-    }
-
-    private fun <T> work(label: String, action: () -> T, completed: (T) -> Unit) {
-        if (busy) return
-        busy = true
-        status.text = label
-        refreshActions()
-        worker.execute {
-            val result = runCatching(action)
-            runOnUiThread {
-                if (isDestroyed || isFinishing) return@runOnUiThread
-                busy = false
-                refreshActions()
-                result.onSuccess {
-                    status.text = ""
-                    completed(it)
-                }.onFailure { error ->
-                    status.text = if (error is InterruptedException) "Operation interrupted."
-                    else error.message ?: "Storage operation failed."
+                }
+                Section.Media -> {
+                    val snapshot = report
+                    if (snapshot == null) item { Text("Run diagnostics on a shared-storage folder to compare files and the media index.") }
+                    else {
+                        val candidates = (snapshot.missing + snapshot.staleDates).distinct()
+                        item {
+                            Text("${candidates.size} missing or outdated item(s) available for rescanning.")
+                            Text("${snapshot.stale.size} visible index row(s) refer to files that were not found.")
+                            if (snapshot.providerUnavailable) Text("MediaStore visibility could not be confirmed.")
+                        }
+                        items(snapshot.stale.take(50)) { stale -> Text("Missing file · ${files.root.relativize(stale)}") }
+                        items(candidates) { path ->
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(
+                                    checked = path in selectedMedia, enabled = available,
+                                    onCheckedChange = { checked ->
+                                        selectedMedia = if (checked) selectedMedia + setOf(path) else selectedMedia - setOf(path)
+                                    },
+                                )
+                                Text(files.root.relativize(path).toString())
+                            }
+                        }
+                        item {
+                            Button(enabled = available && selectedMedia.isNotEmpty() && selectedMedia.size <= 1000,
+                                onClick = { previewScan(selectedMedia) }) { Text("Review ${selectedMedia.size} selected for rescan") }
+                            if (scanResults.isNotEmpty()) Text(scanResults)
+                        }
+                    }
+                }
+                Section.Picker -> {
+                    item {
+                        OutlinedButton(enabled = available, onClick = {
+                            picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+                        }) { Text("Test system photo picker") }
+                        OutlinedButton(enabled = available, onClick = {
+                            try {
+                                startActivity(Intent(MediaStore.ACTION_PICK_IMAGES_SETTINGS))
+                            } catch (_: ActivityNotFoundException) {
+                                message = "This Android build does not expose cloud-provider settings."
+                            } catch (_: SecurityException) {
+                                message = "Android denied access to photo picker settings."
+                            }
+                        }) { Text("Open cloud-provider settings") }
+                        Text("Android exposes the active provider in system settings. Compare picker availability with the local index and .nomedia exclusions.")
+                    }
+                    val markers = report?.markers.orEmpty().toList()
+                    items(markers) { marker ->
+                        Text("Excluded by ${files.root.relativize(marker)}")
+                        OutlinedButton(enabled = available && undo == null, onClick = {
+                            confirm = Confirmation("Temporarily disable .nomedia",
+                                "Rename ${files.root.relativize(marker)} without deleting it. Media under its parent may appear after rescanning. Undo is available in this session.") {
+                                work("Changing .nomedia marker") {
+                                    undo = runInterruptible(Dispatchers.IO) { changeMarker(files, marker) }
+                                    message = "Marker renamed. Run diagnostics again and review files before rescanning."
+                                }
+                            }
+                        }) { Text("Review marker change") }
+                    }
+                }
+                Section.Dates -> {
+                    item {
+                        PathField(inspectedPath, { inspectedPath = it }, available)
+                        OutlinedButton(enabled = available && hasStorage && inspectedPath.isNotBlank(), onClick = {
+                            work("Reading embedded and indexed dates") {
+                                detail = runInterruptible(Dispatchers.IO) {
+                                    mediaDetails(contentResolver, files, StorageEntry(selectedPath(), false))
+                                }
+                            }
+                        }) { Text("Inspect file dates") }
+                        HorizontalDivider()
+                        OutlinedButton(enabled = available, onClick = { importManifest.launch(arrayOf("application/json", "text/plain", "application/octet-stream")) }) {
+                            Text("Import Fenrir manifest")
+                        }
+                    }
+                    restoreManifest?.let { manifest ->
+                        item {
+                            Text("${manifest.files.size} file entries · original source hashes ${if (manifest.sourceVerified) "compared" else "unchecked"}")
+                            OutlinedTextField(restoreRoot, { restoreRoot = it; manifestCheck = null },
+                                Modifier.fillMaxWidth(), enabled = available, singleLine = true,
+                                label = { Text("Restore destination (blank for shared-storage root)") })
+                            Button(enabled = available && hasStorage, onClick = {
+                                work("Checking restored bytes and timestamps") {
+                                    val destination = if (restoreRoot.isBlank()) files.root else resolveRelative(files, restoreRoot.trimEnd('/'))
+                                    manifestCheck = runInterruptible(Dispatchers.IO) { checkManifest(files, destination, manifest) }
+                                }
+                            }) { Text("Verify restored files") }
+                        }
+                    }
+                    val check = manifestCheck
+                    if (check != null) {
+                        item {
+                            Text(check.summary())
+                            val changes = check.timestamps.take(1000)
+                            OutlinedButton(enabled = available && changes.isNotEmpty(), onClick = {
+                                confirm = Confirmation("Restore original modification times",
+                                    "Recheck bytes, update timestamps for ${changes.size} verified file(s), and rescan affected media. Embedded dates stay intact.") {
+                                    work("Repairing confirmed timestamps") {
+                                        val repair = runInterruptible(Dispatchers.IO) { applyTimestamps(files, changes) }
+                                        manifestCheck = null
+                                        repairResults = "${repair.updated} exact · ${repair.rounded} rounded · ${repair.failures.size} failed"
+                                        if (repair.media.isNotEmpty()) {
+                                            repairResults += " · " + withContext(Dispatchers.IO) {
+                                                scanSelected(this@MainActivity, files, repair.media).toString()
+                                            }
+                                        }
+                                    }
+                                }
+                            }) { Text("Review ${changes.size} timestamp changes") }
+                        }
+                        items(check.timestamps.take(25)) { change ->
+                            Text("${files.root.relativize(change.path)}\n${change.current} → ${change.source.modified}")
+                        }
+                        items(check.differences.take(25)) { Text(it) }
+                    }
+                    if (repairResults.isNotEmpty()) item { Text(repairResults) }
+                }
+                Section.Permissions -> {
+                    item {
+                        Text(rootStatus)
+                        PathField(inspectedPath, { inspectedPath = it }, available)
+                        OutlinedButton(enabled = available && rootStatus == "Root unchecked", onClick = {
+                            work("Checking optional root access") {
+                                val reader = RootReader(cacheDir, files.root)
+                                val verified = runInterruptible(Dispatchers.IO) {
+                                    try { reader.check(); true } catch (cancelled: InterruptedException) {
+                                        throw cancelled
+                                    } catch (_: Exception) { false }
+                                }
+                                rootReader = if (verified) reader else null
+                                rootStatus = if (verified) "Root verified (UID 0)" else "Root unavailable or denied"
+                            }
+                        }) { Text("Check optional root access") }
+                        OutlinedButton(enabled = available && hasStorage && inspectedPath.isNotBlank(), onClick = {
+                            work("Inspecting permissions") {
+                                detail = runInterruptible(Dispatchers.IO) { inspectPermissions(files, selectedPath(), rootReader) }
+                            }
+                        }) { Text("Inspect permissions and label") }
+                        Text("Shared storage supplies owner and mode information through Android. Repair requires an app-specific expected state.")
+                    }
+                }
+                Section.Cleanup -> {
+                    val candidates = report?.cleanup.orEmpty()
+                    item { Text(if (report == null) "Run diagnostics to preview cleanup candidates." else "${candidates.size} candidates for review. Folder names alone cannot establish whether data is safe to remove.") }
+                    items(candidates) { item ->
+                        Column {
+                            Text(files.root.relativize(item.path).toString())
+                            Text(item.reason, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            if (item.canQuarantine) OutlinedButton(enabled = available && undo == null, onClick = {
+                                confirm = Confirmation("Quarantine a previous transfer stage",
+                                    "Rename ${files.root.relativize(item.path)} without deleting files. Close any active Fenrir transfer to this directory first.") {
+                                    work("Quarantining selected stage") {
+                                        undo = runInterruptible(Dispatchers.IO) { quarantineStage(files, item.path) }
+                                        message = "Stage renamed. Undo restores its previous name."
+                                    }
+                                }
+                            }) { Text("Review quarantine") }
+                        }
+                    }
+                }
+                Section.Report -> {
+                    item { Text(report?.summary(files.root) ?: "Run diagnostics to create a restoration report.") }
+                    if (scanResults.isNotEmpty()) item { Text(scanResults) }
+                    if (repairResults.isNotEmpty()) item { Text(repairResults) }
+                    manifestCheck?.let { check -> item { Text(check.summary()) } }
                 }
             }
+            undo?.let { rename ->
+                item {
+                    OutlinedButton(enabled = available, onClick = {
+                        work("Undoing change") {
+                            runInterruptible(Dispatchers.IO) { undoRename(files, rename) }
+                            undo = null
+                            message = "Original name restored."
+                        }
+                    }) { Text("Undo last rename") }
+                }
+            }
+            item { HorizontalDivider(Modifier.padding(top = 10.dp, bottom = 16.dp)) }
+        }
+
+        confirm?.let { request ->
+            AlertDialog(
+                onDismissRequest = { confirm = null },
+                title = { Text(request.title) },
+                text = { Text(request.text) },
+                confirmButton = { TextButton(onClick = { confirm = null; request.action() }) { Text("Confirm") } },
+                dismissButton = { TextButton(onClick = { confirm = null }) { Text("Cancel") } },
+            )
         }
     }
+}
 
-    private fun preview(entries: List<StorageEntry>): String =
-        entries.take(12).joinToString("\n") { files.root.relativize(it.path).toString() } +
-            if (entries.size > 12) "\n…and ${entries.size - 12} more" else ""
-
-    private fun confirm(title: String, detail: String, action: () -> Unit) {
-        AlertDialog.Builder(this).setTitle(title).setMessage(detail).setNegativeButton("Cancel", null)
-            .setPositiveButton("Continue") { _, _ -> action() }.show()
-    }
-
-    private fun message(title: String, text: String) {
-        AlertDialog.Builder(this).setTitle(title).setMessage(text).setPositiveButton("Close", null).show()
-    }
+@Composable
+private fun PathField(path: String, update: (String) -> Unit, available: Boolean) {
+    OutlinedTextField(path, update, Modifier.fillMaxWidth(), enabled = available, singleLine = true,
+        label = { Text("File or folder relative to shared storage") })
 }
