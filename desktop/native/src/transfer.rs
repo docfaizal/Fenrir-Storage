@@ -293,7 +293,7 @@ impl<'a> Transfer<'a> {
     }
 
     fn shell(&mut self, script: &str) -> io::Result<Vec<u8>> {
-        self.command(&["shell", "-T", script], false, |_, _, output, _, _| {
+        self.binary_shell(script, false, |_, _, output| {
             let mut bytes = Vec::new();
             output.take(128 * 1024 + 1).read_to_end(&mut bytes)?;
             if bytes.len() > 128 * 1024 {
