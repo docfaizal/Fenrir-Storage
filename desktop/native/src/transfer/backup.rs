@@ -55,6 +55,21 @@ impl Stamp {
         })
     }
 
+    pub(super) fn android_stat(line: &str) -> io::Result<(u64, Self)> {
+        let mut parts = line.split_whitespace();
+        let bytes = parts.next().and_then(|n| n.parse().ok()).ok_or_else(|| invalid("Android stat returned an invalid size."))?;
+        let seconds = parts.next().and_then(|n| n.parse().ok()).ok_or_else(|| invalid("Android stat returned an invalid timestamp."))?;
+        let mut stamp = Self::seconds(seconds);
+        if let Some((_, fraction)) = parts.nth(1).and_then(|time| time.split_once('.'))
+            && !fraction.is_empty() && fraction.len() <= 9
+            && let Ok(value) = fraction.parse::<u32>()
+        {
+            stamp.nanos = value * 10_u32.pow(9 - fraction.len() as u32);
+            stamp.precision = "fractional";
+        }
+        Ok((bytes, stamp))
+    }
+
     fn time(self) -> io::Result<SystemTime> {
         let seconds = Duration::from_secs(self.seconds.unsigned_abs());
         let time = if self.seconds < 0 {
@@ -67,7 +82,13 @@ impl Stamp {
     }
 
     fn apply(self, file: &File) -> io::Result<()> {
-        file.set_times(FileTimes::new().set_modified(self.time()?))
+        let time = self.time()?;
+        file.set_times(FileTimes::new().set_modified(time))?;
+        let actual = file.metadata()?.modified()?;
+        if actual.duration_since(time).or_else(|_| time.duration_since(actual)).map_err(io::Error::other)? > Duration::from_nanos(99) {
+            return Err(invalid("The destination filesystem did not retain the source timestamp."));
+        }
+        Ok(())
     }
 }
 
@@ -233,20 +254,11 @@ pub(super) fn run(
     connection.shell(&as_user(&checks, root))?;
     let single = if !root && selected.len() == 1 {
         let script = format!(
-            "p={}; if [ -f \"$p\" ]; then stat -c '%s %Y' \"$p\"; fi",
+            "p={}; if [ -f \"$p\" ]; then stat -c '%s %Y %y' \"$p\"; fi",
             quote(&selected[0])
         );
         let reply = String::from_utf8(connection.shell(&script)?).map_err(io::Error::other)?;
-        reply
-            .split_whitespace()
-            .next()
-            .and_then(|value| value.parse::<u64>().ok())
-            .and_then(|size| {
-                Some((
-                    size,
-                    Stamp::seconds(reply.split_whitespace().nth(1)?.parse().ok()?),
-                ))
-            })
+        if reply.trim().is_empty() { None } else { Some(Stamp::android_stat(&reply)?) }
     } else {
         None
     };
@@ -314,84 +326,93 @@ fn stream(
         &["shell", "-T", &script],
         false,
         |connection, _, input, activity, started| {
-            let mut archive = tar::Archive::new(io::BufReader::with_capacity(BUFFER, input));
-            let mut buffer = vec![0; BUFFER];
-            for entry in archive.entries()? {
+            extract_archive(input, snapshot, paths, |size| {
+                connection.check()?;
                 note(activity, started);
-                let mut entry = entry?;
-                let raw_path = entry.path_bytes();
-                let name = std::str::from_utf8(&raw_path)
-                    .map_err(|_| invalid("TAR returned a filename that is not UTF-8."))?;
-                let name = name
-                    .strip_prefix("./")
-                    .unwrap_or(name)
-                    .trim_end_matches('/');
-                relative(name)?;
-                if !paths.iter().any(|path| belongs(name, path))
-                    || !snapshot.seen.insert(name.to_string())
-                {
-                    return Err(invalid(
-                        "TAR contains a duplicate or an entry outside the selection.",
-                    ));
-                }
-                let name = name.to_string();
-                let kind = entry.header().entry_type();
-                if !(kind.is_file() || kind.is_dir()) {
-                    return Err(io::Error::other(format!(
-                        "Unsupported link or special file: {name}"
-                    )));
-                }
-                let mut stamp = Stamp::seconds(
-                    i64::try_from(entry.header().mtime()?).map_err(io::Error::other)?,
-                );
-                if let Some(extensions) = entry.pax_extensions()? {
-                    for extension in extensions {
-                        let extension = extension?;
-                        if extension.key_bytes() == b"mtime" {
-                            stamp = Stamp::parse(extension.value().map_err(io::Error::other)?)?;
-                        }
-                    }
-                }
-                let stored = snapshot.mapped(&name);
-                let target = snapshot.target(&stored);
-                let bytes = entry.size();
-                let digest = if kind.is_dir() {
-                    fs::create_dir_all(&target)?;
-                    None
-                } else {
-                    ensure_space(&snapshot.stage, bytes)?;
-                    fs::create_dir_all(target.parent().expect("staged file parent"))?;
-                    let mut file = File::create_new(&target)?;
-                    let (written, digest) =
-                        hash_copy(&mut entry, &mut file, &mut buffer, |size| {
-                            connection.check()?;
-                            note(activity, started);
-                            connection.advance(size);
-                            Ok(())
-                        })?;
-                    if written != bytes {
-                        return Err(invalid("TAR entry ended before the declared size."));
-                    }
-                    stamp.apply(&file)?;
-                    Some(digest)
-                };
-                snapshot.entries.push(Entry {
-                    original: name,
-                    stored,
-                    bytes,
-                    stamp,
-                    digest,
-                });
-            }
-            io::copy(&mut archive.into_inner(), &mut io::sink())?;
-            if !paths.iter().all(|path| snapshot.seen.contains(*path)) {
-                return Err(invalid(
-                    "TAR ended before all selected items were received.",
-                ));
-            }
-            Ok(())
+                connection.advance(size);
+                Ok(())
+            })
         },
     )
+}
+
+fn extract_archive(
+    input: impl io::Read,
+    snapshot: &mut Snapshot,
+    paths: &[&str],
+    mut advance: impl FnMut(usize) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut archive = tar::Archive::new(io::BufReader::with_capacity(BUFFER, input));
+    let mut buffer = vec![0; BUFFER];
+    for entry in archive.entries()? {
+        advance(0)?;
+        let mut entry = entry?;
+        let raw_path = entry.path_bytes();
+        let name = std::str::from_utf8(&raw_path)
+            .map_err(|_| invalid("TAR returned a filename that is not UTF-8."))?;
+        let name = name
+            .strip_prefix("./")
+            .unwrap_or(name)
+            .trim_end_matches('/');
+        relative(name)?;
+        if !paths.iter().any(|path| belongs(name, path))
+            || !snapshot.seen.insert(name.to_string())
+        {
+            return Err(invalid(
+                "TAR contains a duplicate or an entry outside the selection.",
+            ));
+        }
+        let name = name.to_string();
+        let kind = entry.header().entry_type();
+        if !(kind.is_file() || kind.is_dir()) {
+            return Err(io::Error::other(format!(
+                "Unsupported link or special file: {name}"
+            )));
+        }
+        let mut stamp = Stamp::seconds(
+            i64::try_from(entry.header().mtime()?).map_err(io::Error::other)?,
+        );
+        if let Some(extensions) = entry.pax_extensions()? {
+            for extension in extensions {
+                let extension = extension?;
+                if extension.key_bytes() == b"mtime" {
+                    stamp = Stamp::parse(extension.value().map_err(io::Error::other)?)?;
+                }
+            }
+        }
+        let stored = snapshot.mapped(&name);
+        let target = snapshot.target(&stored);
+        let bytes = entry.size();
+        let digest = if kind.is_dir() {
+            fs::create_dir_all(&target)?;
+            None
+        } else {
+            ensure_space(&snapshot.stage, bytes)?;
+            fs::create_dir_all(target.parent().expect("staged file parent"))?;
+            let mut file = File::create_new(&target)?;
+            let (written, digest) =
+                hash_copy(&mut entry, &mut file, &mut buffer, &mut advance)?;
+            if written != bytes {
+                return Err(invalid("TAR entry ended before the declared size."));
+            }
+            stamp.apply(&file)?;
+            Some(digest)
+        };
+        snapshot.entries.push(Entry {
+            original: name,
+            stored,
+            bytes,
+            stamp,
+            digest,
+        });
+    }
+    io::copy(&mut archive.into_inner(), &mut io::sink())?;
+    if !paths.iter().all(|path| snapshot.seen.contains(*path)) {
+        return Err(invalid(
+            "TAR ended before all selected items were received.",
+        ));
+    }
+    Ok(())
 }
 
 fn direct(
@@ -449,10 +470,13 @@ fn complete(
     );
     let mut buffer = vec![0; BUFFER];
     let mut source_checks = String::new();
-    for entry in &snapshot.entries {
+    let mut start = 0;
+    let directory = snapshot.stage.join("files");
+    for index in 0..snapshot.entries.len() {
+        let entry = &snapshot.entries[index];
         connection.check()?;
         if let Some(expected) = &entry.digest {
-            let mut file = File::open(snapshot.target(&entry.stored))?;
+            let mut file = File::open(directory.join(&entry.stored))?;
             let (_, actual) = hash_copy(&mut file, &mut io::sink(), &mut buffer, |size| {
                 connection.check()?;
                 connection.advance(size);
@@ -464,20 +488,27 @@ fn complete(
                     entry.original
                 )));
             }
-            let path = quote(&format!("{base}/{}", entry.original));
-            let metadata = format!("{} {}", entry.bytes, entry.stamp.seconds);
-            source_checks.push_str(&format!("p={path}; [ ! -L \"$p\" ] && [ -f \"$p\" ] && [ \"$(stat -c '%s %Y' \"$p\")\" = {} ] || {{ echo \"Source changed or became inaccessible: $p\" >&2; exit 1; }}; ", quote(&metadata)));
             if source {
+                let path = quote(&format!("{base}/{}", entry.original));
+                source_checks.push_str(&format!("p={path}; [ ! -L \"$p\" ] && [ -f \"$p\" ] || exit 1; "));
                 source_checks.push_str(&format!("h=$(sha256sum < \"$p\") && [ \"${{h%% *}}\" = {expected} ] || {{ echo \"Source hash differs: $p\" >&2; exit 1; }}; "));
             }
-            if source_checks.len() >= 3500 {
-                connection.shell(&as_user(&source_checks, root))?;
-                source_checks.clear();
-            }
+        }
+        let path = quote(&format!("{base}/{}", entry.original));
+        let kind = if entry.digest.is_some() { "-f" } else { "-d" };
+        source_checks.push_str(&format!("p={path}; [ ! -L \"$p\" ] && [ {kind} \"$p\" ] && stat -c '%s %Y %y' \"$p\" || {{ echo \"Source changed or became inaccessible: $p\" >&2; exit 1; }}; "));
+        if source_checks.len() >= 3500 {
+            collect_times(connection, root, &source_checks, &mut snapshot.entries[start..=index])?;
+            start = index + 1;
+            source_checks.clear();
         }
     }
     if !source_checks.is_empty() {
-        connection.shell(&as_user(&source_checks, root))?;
+        collect_times(connection, root, &source_checks, &mut snapshot.entries[start..])?;
+    }
+    for entry in snapshot.entries.iter().filter(|entry| entry.digest.is_some()) {
+        let file = File::options().write(true).open(directory.join(&entry.stored))?;
+        entry.stamp.apply(&file)?;
     }
     let mut directories = snapshot
         .entries
@@ -502,6 +533,23 @@ fn complete(
     connection.check()
 }
 
+fn collect_times(connection: &mut Transfer<'_>, root: bool, script: &str, entries: &mut [Entry]) -> io::Result<()> {
+    let response = connection.shell(&as_user(script, root))?;
+    let response = std::str::from_utf8(&response).map_err(io::Error::other)?;
+    let mut lines = response.lines();
+    for entry in entries {
+        let (bytes, stamp) = Stamp::android_stat(lines.next().ok_or_else(|| invalid("Android returned incomplete metadata."))?)?;
+        if entry.stamp.seconds != stamp.seconds || (entry.digest.is_some() && entry.bytes != bytes)
+            || (entry.stamp.precision == "fractional" && stamp.precision == "fractional" && entry.stamp.nanos != stamp.nanos)
+        {
+            return Err(io::Error::other(format!("Source changed during backup: {}", entry.original)));
+        }
+        if stamp.precision == "fractional" { entry.stamp = stamp; }
+    }
+    if lines.next().is_some() { return Err(invalid("Android returned unexpected metadata.")); }
+    Ok(())
+}
+
 fn ensure_space(path: &Path, bytes: u64) -> io::Result<()> {
     if disk_space(path).is_some_and(|free| free < bytes) {
         return Err(io::Error::other(
@@ -514,6 +562,81 @@ fn ensure_space(path: &Path, bytes: u64) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TestFolder(PathBuf);
+
+    impl TestFolder {
+        fn new() -> Self {
+            let id = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+            let path = std::env::temp_dir().join(format!("fenrir-transfer-test-{}-{id}", std::process::id()));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestFolder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn fixture_entry(tar: &mut tar::Builder<Vec<u8>>, name: &str, kind: tar::EntryType, bytes: &[u8]) {
+        let mut header = tar::Header::new_gnu();
+        header.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());
+        header.set_entry_type(kind);
+        header.set_size(bytes.len() as u64);
+        header.set_mtime(1_735_689_600);
+        header.set_cksum();
+        tar.append(&header, bytes).unwrap();
+    }
+
+    #[test]
+    fn streams_hidden_unicode_case_collisions_empty_dirs_and_thousands_of_files() {
+        let working = TestFolder::new();
+        let (mut snapshot, final_path) = Snapshot::allocate(&working.0).unwrap();
+        let mut tar = tar::Builder::new(Vec::new());
+        for name in ["./DCIM/", "./DCIM/empty/"] { fixture_entry(&mut tar, name, tar::EntryType::Directory, b""); }
+        for name in ["./DCIM/.hidden", "./DCIM/照片.jpg", "./DCIM/Case", "./DCIM/case", "./DCIM/CON", "./DCIM/a\\b"] {
+            fixture_entry(&mut tar, name, tar::EntryType::Regular, b"fixture\0bytes");
+        }
+        for i in 0..2048 { fixture_entry(&mut tar, &format!("./DCIM/{i}.bin"), tar::EntryType::Regular, b"ok"); }
+        let bytes = tar.into_inner().unwrap();
+        extract_archive(bytes.as_slice(), &mut snapshot, &["DCIM"], |_| Ok(())).unwrap();
+        assert_eq!(snapshot.entries.len(), 2056);
+        assert!(snapshot.stage.join("files/DCIM/empty").is_dir());
+        assert!(snapshot.entries.iter().any(|entry| entry.original == "DCIM/a\\b" && entry.stored.contains("~fenrir~")));
+        assert!(snapshot.entries.iter().any(|entry| entry.original == "DCIM/case" && entry.stored.contains("~fenrir~")));
+        let file = snapshot.stage.join("files/DCIM/照片.jpg");
+        assert_eq!(fs::read(&file).unwrap(), b"fixture\0bytes");
+        assert_eq!(fs::metadata(file).unwrap().modified().unwrap(), UNIX_EPOCH + Duration::from_secs(1_735_689_600));
+        assert!(!final_path.exists());
+    }
+
+    #[test]
+    fn rejects_links_traversal_truncated_data_and_cancellation() {
+        let working = TestFolder::new();
+        for (name, kind, truncate, cancel) in [
+            ("./DCIM/escape", tar::EntryType::Symlink, false, false),
+            ("./DCIM/../escape", tar::EntryType::Regular, false, false),
+            ("./DCIM/image", tar::EntryType::Regular, true, false),
+            ("./DCIM/image", tar::EntryType::Regular, false, true),
+        ] {
+            let case = working.0.join(format!("case-{kind:?}-{truncate}-{cancel}-{}", if name.contains("..") { 1 } else { 0 }));
+            fs::create_dir(&case).unwrap();
+            let (mut snapshot, final_path) = Snapshot::allocate(&case).unwrap();
+            let mut tar = tar::Builder::new(Vec::new());
+            fixture_entry(&mut tar, "DCIM/", tar::EntryType::Directory, b"");
+            fixture_entry(&mut tar, name, kind, &[1; 1024]);
+            let mut bytes = tar.into_inner().unwrap();
+            if truncate { bytes.truncate(1280); }
+            let result = extract_archive(bytes.as_slice(), &mut snapshot, &["DCIM"], |_| {
+                if cancel { Err(io::Error::new(io::ErrorKind::Interrupted, "test cancel")) } else { Ok(()) }
+            });
+            assert!(result.is_err());
+            assert!(!final_path.exists());
+            assert!(!case.join("escape").exists());
+        }
+    }
 
     #[test]
     fn preserves_regular_names_and_maps_windows_collisions() {
@@ -549,5 +672,13 @@ mod tests {
             UNIX_EPOCH.duration_since(stamp.time().unwrap()).unwrap(),
             Duration::from_millis(1250)
         );
+    }
+
+    #[test]
+    fn android_stat_distinguishes_fractional_and_second_precision() {
+        let (bytes, stamp) = Stamp::android_stat("12 101 1970-01-01 00:01:41.123456789 +0000").unwrap();
+        assert_eq!((bytes, stamp.seconds, stamp.nanos, stamp.precision), (12, 101, 123_456_789, "fractional"));
+        let (_, stamp) = Stamp::android_stat("12 101 1970-01-01 00:01:41 +0000").unwrap();
+        assert_eq!(stamp.precision, "seconds");
     }
 }

@@ -95,6 +95,7 @@ pub(super) fn run(
     }) {
         return Err(invalid("Android created an unexpected staging path."));
     }
+    session.shell(&format!("umask 077; : > {}", quote(&format!("{stage}/.nomedia"))))?;
     let result: io::Result<String> = (|| {
         session.phase("Restoring", Some(total.saturating_sub(skipped)));
         match method {
@@ -107,17 +108,21 @@ pub(super) fn run(
             Method::Auto => unreachable!(),
         }
         session.phase("Verifying staged data", None);
-        verify_and_publish(session, &plan, stage, destination, conflict)?;
+        let rounded = verify_and_publish(session, &plan, stage, destination, conflict)?;
         Ok(format!(
-            "Restore verified · {} item(s), {} file(s) resumed",
+            "Restore verified · {} item(s), {} file(s) resumed, {} timestamp(s) limited to seconds",
             plan.len(),
-            plan.iter().filter(|item| item.skip).count()
+            plan.iter().filter(|item| item.skip).count(),
+            rounded
         ))
     })();
     match result {
         Ok(message) => {
-            session.shell(&format!("rm -r -- {}", quote(stage)))?;
-            Ok(message)
+            if session.shell(&format!("rm -r -- {}", quote(stage))).is_ok() {
+                Ok(message)
+            } else {
+                Ok(format!("{message}. Unremoved stage: {stage}"))
+            }
         }
         Err(error) => Err(io::Error::new(
             error.kind(),
@@ -455,9 +460,14 @@ fn read_indices(session: &mut Transfer<'_>, script: &str) -> io::Result<Vec<usiz
 }
 
 fn stream(session: &mut Transfer<'_>, plan: &mut [Item], stage: &str) -> io::Result<()> {
-    session.shell("head -c 1024 /dev/zero | tar -o --no-same-permissions -tf - >/dev/null")?;
+    let options = session.shell(concat!(
+        "if head -c 1024 /dev/zero | tar -o --no-same-permissions -tf - >/dev/null 2>&1; then printf safe; ",
+        "elif head -c 1024 /dev/zero | tar -o -tf - >/dev/null 2>&1; then printf sanitized; ",
+        "else echo 'Android TAR cannot extract while ignoring archive ownership.' >&2; exit 1; fi"
+    ))?;
+    let modes = if options == b"safe" { " --no-same-permissions" } else { "" };
     let script = format!(
-        "umask 077; tar -o --no-same-permissions -xf - -C {}",
+        "umask 077; tar -o{modes} -xf - -C {}",
         quote(stage)
     );
     session.command(
@@ -498,8 +508,7 @@ fn stream(session: &mut Transfer<'_>, plan: &mut [Item], stage: &str) -> io::Res
                             Ok(())
                         },
                     };
-                    let mut buffered = io::BufReader::with_capacity(BUFFER, &mut content);
-                    tar.append(&header, &mut buffered)?;
+                    tar.append(&header, &mut content)?;
                     if read != item.size || file.into_inner().metadata()?.len() != item.size {
                         return Err(io::Error::other(format!(
                             "Windows source changed: {}",
@@ -520,7 +529,7 @@ fn set_name(
     tar: &mut tar::Builder<impl Write>,
     header: &mut tar::Header,
     name: &str,
-) -> io::Result<()> {
+) -> io::Result<usize> {
     if name.len() < 100 {
         header.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());
     } else {
@@ -627,6 +636,8 @@ fn verify_and_publish(
         flush(session, &mut commands, false)?;
     }
     flush(session, &mut commands, true)?;
+    let mut expected = Vec::new();
+    let mut rounded = 0;
     for item in plan.iter().rev().filter(|item| !item.keep_directory_time) {
         let path = quote(&format!("{destination}/{}", item.name));
         let seconds = item.stamp.seconds;
@@ -644,10 +655,33 @@ fn verify_and_publish(
         } else {
             ""
         };
-        commands.push_str(&format!("p={path}; [ ! -L \"$p\" ] && [ -e \"$p\" ] && [ \"$(realpath \"$p\" && printf .)\" = \"$(printf '%s\\n.' \"$p\")\" ] && {{ touch -c -m -d '@{sign}{touch_seconds}.{fractional:09}' \"$p\" 2>/dev/null || touch -c -m -d '@{seconds}' \"$p\"; }} && [ \"$(stat -c %Y \"$p\")\" = {seconds} ] || {{ echo \"Could not restore or verify the timestamp: $p\" >&2; exit 1; }}; "));
-        flush(session, &mut commands, false)?;
+        let kind = if item.directory { "-d" } else { "-f" };
+        commands.push_str(&format!("p={path}; [ ! -L \"$p\" ] && [ {kind} \"$p\" ] && [ \"$(realpath \"$p\" && printf .)\" = \"$(printf '%s\\n.' \"$p\")\" ] && {{ touch -c -m -d '@{sign}{touch_seconds}.{fractional:09}' \"$p\" 2>/dev/null || touch -c -m -d '@{seconds}' \"$p\"; }} && stat -c '%s %Y %y' \"$p\" || {{ echo \"Could not restore or verify the timestamp: $p\" >&2; exit 1; }}; "));
+        expected.push(item);
+        if commands.len() >= 3500 {
+            rounded += verify_metadata(session, &commands, &expected)?;
+            commands.clear();
+            expected.clear();
+        }
     }
-    flush(session, &mut commands, true)
+    if !commands.is_empty() { rounded += verify_metadata(session, &commands, &expected)?; }
+    Ok(rounded)
+}
+
+fn verify_metadata(session: &mut Transfer<'_>, script: &str, expected: &[&Item]) -> io::Result<usize> {
+    let reply = session.shell(script)?;
+    let reply = std::str::from_utf8(&reply).map_err(io::Error::other)?;
+    let mut lines = reply.lines();
+    let mut rounded = 0;
+    for item in expected {
+        let (length, actual) = Stamp::android_stat(lines.next().ok_or_else(|| invalid("Incomplete destination metadata."))?)?;
+        if actual.seconds != item.stamp.seconds || (!item.directory && length != item.size) {
+            return Err(io::Error::other(format!("Destination timestamp or size differs: {}", item.name)));
+        }
+        rounded += usize::from(actual.nanos != item.stamp.nanos);
+    }
+    if lines.next().is_some() { return Err(invalid("Unexpected destination metadata.")); }
+    Ok(rounded)
 }
 
 fn flush(session: &mut Transfer<'_>, commands: &mut String, end: bool) -> io::Result<()> {

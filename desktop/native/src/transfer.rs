@@ -225,6 +225,11 @@ impl<'a> Transfer<'a> {
         let stderr = child.stderr.take().expect("ADB stderr pipe");
         let cancelled = self.cancelled;
         let start = Instant::now();
+        let idle_limit = if matches!(args.first().copied(), Some("push" | "pull")) {
+            Duration::from_secs(2 * 60 * 60)
+        } else {
+            IDLE_LIMIT
+        };
         let activity = AtomicU64::new(0);
         thread::scope(|threads| {
             let (finished, signal) = mpsc::channel();
@@ -236,7 +241,7 @@ impl<'a> Transfer<'a> {
                     }
                     let stopping = cancelled.load(Ordering::Relaxed)
                         || start.elapsed().as_millis() as u64
-                            > activity.load(Ordering::Relaxed) + IDLE_LIMIT.as_millis() as u64;
+                            > activity.load(Ordering::Relaxed) + idle_limit.as_millis() as u64;
                     if stopping
                         || !matches!(
                             signal.recv_timeout(Duration::from_millis(100)),
