@@ -39,4 +39,4 @@
 ## Next
 
 - Follow the [Windows and physical-device checks](README.md). With the phone disconnected, drag the divider in both directions and scroll each pane separately. With an authorized device connected, verify the friendly name and raw model, compare transport against the actual connection, open and reopen a small test folder, and confirm listings refresh after reconnect. Use the History listing timings to compare the first and cached expansion.
-- Validate the new transfer and diagnostic paths on authorized isolated fixtures before considering a merge. Incomplete Windows backups can be inspected and retried as a fresh snapshot. Restore recovery retains matching files already published on Android.
+- Validate the new transfer and diagnostic paths on authorized isolated fixtures before considering a merge. Backup recovery reuses verified checkpoint files for the same selected paths and creates a fresh snapshot. Restore recovery retains matching files already published on Android.

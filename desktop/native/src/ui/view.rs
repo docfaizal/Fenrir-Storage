@@ -512,6 +512,7 @@ impl Fenrir {
                     }).response.on_hover_text("Choose what happens to existing Android files.");
                 } else {
                     ui.checkbox(&mut self.verify_source, "Compare hashes with Android").on_hover_text("Read each original file again on Android and compare its SHA-256. This can take as long as another full read.");
+                    ui.checkbox(&mut self.resume_backup, "Reuse files from an incomplete backup").on_hover_text("Use verified local copies for the same device and selection. The incomplete snapshot stays available separately.");
                 }
                 let disabled = self.transfer_unavailable(restore);
                 ui.horizontal(|ui| {

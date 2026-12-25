@@ -51,6 +51,7 @@ struct Fenrir {
     transfer_method: Method,
     conflict: Conflict,
     verify_source: bool,
+    resume_backup: bool,
     transfer_prompt: Option<bool>,
     transfer_cancel: Option<Arc<AtomicBool>>,
     transfer_progress: Option<Progress>,
@@ -110,6 +111,7 @@ impl Fenrir {
             transfer_method: Method::Auto,
             conflict: Conflict::Stop,
             verify_source: false,
+            resume_backup: false,
             transfer_prompt: None,
             transfer_cancel: None,
             transfer_progress: None,
@@ -406,6 +408,7 @@ impl Fenrir {
                     .collect(),
                 destination: windows,
                 verify_source: self.verify_source,
+                resume: self.resume_backup,
             }
         };
         self.notice = None;

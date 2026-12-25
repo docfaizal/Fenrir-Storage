@@ -56,6 +56,7 @@ pub enum Job {
         selection: Vec<String>,
         destination: PathBuf,
         verify_source: bool,
+        resume: bool,
     },
     Restore {
         source: PathBuf,
@@ -124,6 +125,7 @@ impl<'a> Transfer<'a> {
                 selection,
                 destination,
                 verify_source,
+                resume,
             } => {
                 if root {
                     let caps = transfer
@@ -135,14 +137,14 @@ impl<'a> Transfer<'a> {
                         ));
                     }
                 }
-                backup::run(
-                    &mut transfer,
+                backup::run(&mut transfer, backup::Options {
                     root,
-                    &selection,
-                    &destination,
-                    method,
+                    selection: &selection,
+                    destination: &destination,
+                    requested: method,
                     verify_source,
-                )
+                    resume,
+                })
             }
             Job::Restore {
                 source,
@@ -239,9 +241,9 @@ impl<'a> Transfer<'a> {
                     if let Some(status) = child.try_wait()? {
                         return Ok(status);
                     }
-                    let stopping = cancelled.load(Ordering::Relaxed)
-                        || start.elapsed().as_millis() as u64
-                            > activity.load(Ordering::Relaxed) + idle_limit.as_millis() as u64;
+                    let last = activity.load(Ordering::Relaxed);
+                    let stopping = cancelled.load(Ordering::Relaxed) || last == u64::MAX
+                        || start.elapsed().as_millis() as u64 > last.saturating_add(idle_limit.as_millis() as u64);
                     if stopping
                         || !matches!(
                             signal.recv_timeout(Duration::from_millis(100)),

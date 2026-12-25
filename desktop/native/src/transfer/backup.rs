@@ -8,7 +8,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, FileTimes};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -103,13 +103,14 @@ struct Entry {
 
 struct Snapshot {
     stage: PathBuf,
+    request: String,
     paths: HashMap<(String, String), String>,
     entries: Vec<Entry>,
     seen: HashSet<String>,
 }
 
 impl Snapshot {
-    fn allocate(destination: &Path) -> io::Result<(Self, PathBuf)> {
+    fn allocate(destination: &Path, request: String) -> io::Result<(Self, PathBuf)> {
         let root = destination.canonicalize()?;
         let id = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -122,6 +123,7 @@ impl Snapshot {
         Ok((
             Self {
                 stage,
+                request,
                 paths: HashMap::new(),
                 entries: Vec::new(),
                 seen: HashSet::new(),
@@ -159,11 +161,13 @@ impl Snapshot {
     }
 
     fn manifest(&self, method: Method, verified: bool, source: bool) -> io::Result<()> {
-        let mut file = File::create(self.stage.join("fenrir-manifest.json"))?;
+        let temporary = self.stage.join("fenrir-manifest.json.tmp");
+        let mut file = File::create(&temporary)?;
         serde_json::to_writer(
             &mut file,
             &json!({
                 "version": 1,
+            "request": self.request,
                 "status": if verified { "complete" } else { "incomplete" },
                 "destination_verified": verified,
                 "source_verified": source,
@@ -186,7 +190,9 @@ impl Snapshot {
             }),
         )?;
         file.flush()?;
-        file.sync_all()
+        file.sync_all()?;
+        drop(file);
+        fs::rename(temporary, self.stage.join("fenrir-manifest.json"))
     }
 }
 
@@ -230,14 +236,17 @@ pub(super) fn windows_name_or_mapping(part: &str) -> bool {
             .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|c| c.is_ascii_hexdigit()))
 }
 
-pub(super) fn run(
-    connection: &mut Transfer<'_>,
-    root: bool,
-    selected: &[String],
-    destination: &Path,
-    requested: Method,
-    verify_source: bool,
-) -> io::Result<String> {
+pub(super) struct Options<'a> {
+    pub root: bool,
+    pub selection: &'a [String],
+    pub destination: &'a Path,
+    pub requested: Method,
+    pub verify_source: bool,
+    pub resume: bool,
+}
+
+pub(super) fn run(connection: &mut Transfer<'_>, options: Options<'_>) -> io::Result<String> {
+    let Options { root, selection: selected, destination, requested, verify_source, resume } = options;
     if selected.is_empty() {
         return Err(invalid("Select Android files or folders first."));
     }
@@ -281,13 +290,24 @@ pub(super) fn run(
             "Direct backup requires one regular file in shared storage. Use TAR stream for folders and rooted access.",
         ));
     }
-    let (mut snapshot, completed) = Snapshot::allocate(destination)?;
+    let mut ordered = paths.clone();
+    ordered.sort_unstable();
+    let request = serde_json::to_vec(&(connection.device.serial.as_str(), base, &ordered, method.label()))?;
+    let request = format!("{:x}", Sha256::digest(&request));
+    let previous = if resume { find_checkpoint(destination, &request)? } else { None };
+    let (mut snapshot, completed) = Snapshot::allocate(destination, request)?;
     let result = (|| {
         snapshot.manifest(method, false, false)?;
+        if let Some((folder, manifest)) = previous {
+            connection.phase("Checking previous backup files", None);
+            recover_files(connection, &mut snapshot, &folder, &manifest, &paths)?;
+        }
+        let reused = snapshot.entries.len();
         connection.phase("Backing up", single.map(|(bytes, _)| bytes));
         match method {
+            Method::Tar if reused > 0 => stream_remaining(connection, &mut snapshot, base, root, &paths)?,
             Method::Tar => stream(connection, &mut snapshot, base, root, &paths)?,
-            Method::Direct => {
+            Method::Direct if reused == 0 => {
                 let (bytes, stamp) = single.expect("validated direct file");
                 direct(
                     connection,
@@ -298,14 +318,16 @@ pub(super) fn run(
                     stamp,
                 )?;
             }
+            Method::Direct => (),
             Method::Auto => unreachable!(),
         }
-        complete(connection, &mut snapshot, base, root, verify_source)?;
+        let source_verified = verify_source || reused > 0;
+        complete(connection, &mut snapshot, base, root, source_verified)?;
         connection.phase("Reading available media dates", None);
         collect_media_dates(connection, &mut snapshot.entries)?;
-        snapshot.manifest(method, true, verify_source)?;
+        snapshot.manifest(method, true, source_verified)?;
         fs::rename(&snapshot.stage, &completed)?;
-        Ok(format!("Backup verified · {}", completed.display()))
+        Ok(format!("Backup verified · {reused} file(s) reused · {}", completed.display()))
     })();
     result.map_err(|error: io::Error| {
         let _ = snapshot.manifest(method, false, false);
@@ -341,6 +363,128 @@ fn stream(
             })
         },
     )
+}
+
+fn find_checkpoint(destination: &Path, request: &str) -> io::Result<Option<(PathBuf, serde_json::Value)>> {
+    let root = destination.canonicalize()?;
+    let mut folders = fs::read_dir(root)?.filter_map(Result::ok).filter(|entry| {
+        entry.file_name().to_str().is_some_and(|name| name.starts_with("Fenrir-") && name.ends_with(".incomplete"))
+            && entry.file_type().is_ok_and(|kind| kind.is_dir() && !kind.is_symlink())
+    }).map(|entry| entry.path()).collect::<Vec<_>>();
+    folders.sort_unstable();
+    for folder in folders.into_iter().rev() {
+        let path = folder.join("fenrir-manifest.json");
+        let Ok(attributes) = path.symlink_metadata() else { continue; };
+        if !attributes.is_file() || attributes.file_type().is_symlink() || attributes.len() > 64 * 1024 * 1024 { continue; }
+        let Ok(file) = File::open(path) else { continue; };
+        let Ok(manifest) = serde_json::from_reader::<_, serde_json::Value>(io::BufReader::new(file)) else { continue; };
+        if manifest["request"].as_str() == Some(request) && manifest["version"].as_u64() == Some(1)
+            && manifest["entries"].as_array().is_some_and(|entries| !entries.is_empty())
+        {
+            return Ok(Some((folder, manifest)));
+        }
+    }
+    Ok(None)
+}
+
+fn recover_files(
+    connection: &mut Transfer<'_>, snapshot: &mut Snapshot, previous: &Path,
+    manifest: &serde_json::Value, selected: &[&str],
+) -> io::Result<()> {
+    let folder = previous.join("files").canonicalize()?;
+    if !folder.starts_with(previous.canonicalize()?) { return Err(invalid("Previous snapshot contents redirect outside the checkpoint.")); }
+    let mut buffer = vec![0; BUFFER];
+    let entries = manifest["entries"].as_array().ok_or_else(|| invalid("Checkpoint entries are missing."))?;
+    for record in entries {
+        connection.check()?;
+        if record["kind"].as_str() != Some("file") { continue; }
+        let path = relative(record["path"].as_str().ok_or_else(|| invalid("Checkpoint source path is missing."))?)?;
+        if !selected.iter().any(|selection| belongs(path, selection)) || snapshot.seen.contains(path) {
+            return Err(invalid("Checkpoint paths overlap or are outside the selection."));
+        }
+        let stored = relative(record["stored_path"].as_str().ok_or_else(|| invalid("Checkpoint file path is missing."))?)?;
+        if !stored.split('/').all(windows_name_or_mapping) { return Err(invalid("Unsafe Windows path in checkpoint.")); }
+        let saved = folder.join(stored);
+        let bytes = record["bytes"].as_u64().ok_or_else(|| invalid("Missing checkpoint size."))?;
+        let expected = record["sha256"].as_str().ok_or_else(|| invalid("Missing checkpoint digest."))?;
+        let Ok(meta) = saved.symlink_metadata() else { continue; };
+        if !meta.is_file() || meta.file_type().is_symlink() || meta.len() != bytes || !saved.canonicalize()?.starts_with(&folder) { continue; }
+        let seconds = record["modified_seconds"].as_i64().ok_or_else(|| invalid("Missing checkpoint timestamp."))?;
+        let nanos = record["modified_nanoseconds"].as_u64().filter(|value| *value < 1_000_000_000).ok_or_else(|| invalid("Invalid checkpoint timestamp."))? as u32;
+        let stamp = Stamp { seconds, nanos, precision: if record["modified_precision"].as_str() == Some("fractional") { "fractional" } else { "seconds" } };
+        let stored = snapshot.mapped(path);
+        let target = snapshot.target(&stored);
+        ensure_space(&snapshot.stage, bytes)?;
+        fs::create_dir_all(target.parent().expect("staged file parent"))?;
+        let mut file = File::create_new(&target)?;
+        let (written, actual) = hash_copy(&mut File::open(saved)?, &mut file, &mut buffer, |size| {
+            connection.check()?;
+            connection.advance(size);
+            Ok(())
+        })?;
+        if written != bytes || actual != expected {
+            drop(file);
+            fs::remove_file(&target)?;
+            continue;
+        }
+        snapshot.seen.insert(path.into());
+        snapshot.entries.push(Entry { original: path.into(), stored, bytes, stamp, digest: Some(actual), dates: None });
+    }
+    Ok(())
+}
+
+fn stream_remaining(connection: &mut Transfer<'_>, snapshot: &mut Snapshot, base: &str, root: bool, paths: &[&str]) -> io::Result<()> {
+    let selected = paths.iter().map(|path| quote(&format!("./{path}"))).collect::<Vec<_>>().join(" ");
+    let listing = as_user(&format!("cd {} && find {selected} -print0", quote(base)), root);
+    let remaining = connection.command(&["shell", "-T", &listing], false, |connection, _, output, activity, started| {
+        const INVENTORY_LIMIT: usize = 64 * 1024 * 1024;
+        let mut inventory = Vec::new();
+        let mut chunk = vec![0; BUFFER];
+        loop {
+            connection.check()?;
+            let bytes = output.read(&mut chunk)?;
+            if bytes == 0 { break; }
+            note(activity, started);
+            inventory.extend_from_slice(&chunk[..bytes]);
+            if inventory.len() > INVENTORY_LIMIT { return Err(invalid("Android inventory exceeds the resume limit. Select smaller groups.")); }
+        }
+        remaining_names(&inventory, paths, &snapshot.seen)
+    })?;
+    if remaining.is_empty() { return Ok(()); }
+    let expected = snapshot.seen.len().saturating_add(remaining.iter().filter(|byte| **byte == 0).count());
+    let script = as_user(&format!("tar --null --no-recursion -cf - -C {} -T -", quote(base)), root);
+    connection.command(&["shell", "-T", &script], true, |connection, input, output, activity, started| {
+        std::thread::scope(|threads| {
+            let mut stdin = input.expect("ADB TAR list input pipe");
+            let send = threads.spawn(move || stdin.write_all(&remaining));
+            let result = extract_archive(output, snapshot, paths, |size| {
+                connection.check()?;
+                note(activity, started);
+                connection.advance(size);
+                Ok(())
+            });
+            if result.is_err() { activity.store(u64::MAX, std::sync::atomic::Ordering::Relaxed); }
+            let sent = send.join().expect("ADB TAR inventory writer");
+            result.and(sent)?;
+            if snapshot.seen.len() != expected { return Err(invalid("The resumed TAR did not match the Android inventory.")); }
+            Ok(())
+        })
+    })
+}
+
+fn remaining_names(inventory: &[u8], selected: &[&str], completed: &HashSet<String>) -> io::Result<Vec<u8>> {
+    let inventory = std::str::from_utf8(inventory).map_err(io::Error::other)?;
+    if !inventory.ends_with('\0') { return Err(invalid("Android returned an incomplete inventory.")); }
+    let mut names = Vec::new();
+    for name in inventory.split_terminator('\0') {
+        let path = relative(name.strip_prefix("./").ok_or_else(|| invalid("Android listed an unexpected path."))?)?;
+        if !selected.iter().any(|root| belongs(path, root)) { return Err(invalid("Android listed an item outside the selection.")); }
+        if !completed.contains(path) {
+            names.extend_from_slice(name.as_bytes());
+            names.push(0);
+        }
+    }
+    Ok(names)
 }
 
 fn extract_archive(
@@ -413,6 +557,9 @@ fn extract_archive(
             digest,
             dates: None,
         });
+        if snapshot.entries.len().is_multiple_of(1024) {
+            snapshot.manifest(Method::Tar, false, false)?;
+        }
     }
     io::copy(&mut archive.into_inner(), &mut io::sink())?;
     if !paths.iter().all(|path| snapshot.seen.contains(*path)) {
@@ -644,7 +791,7 @@ mod tests {
     #[test]
     fn streams_hidden_unicode_case_collisions_empty_dirs_and_thousands_of_files() {
         let working = TestFolder::new();
-        let (mut snapshot, final_path) = Snapshot::allocate(&working.0).unwrap();
+        let (mut snapshot, final_path) = Snapshot::allocate(&working.0, "fixture".into()).unwrap();
         let mut tar = tar::Builder::new(Vec::new());
         for name in ["./DCIM/", "./DCIM/empty/"] { fixture_entry(&mut tar, name, tar::EntryType::Directory, b""); }
         for name in ["./DCIM/.hidden", "./DCIM/照片.jpg", "./DCIM/Case", "./DCIM/case", "./DCIM/CON", "./DCIM/a\\b"] {
@@ -674,7 +821,7 @@ mod tests {
         ] {
             let case = working.0.join(format!("case-{kind:?}-{truncate}-{cancel}-{}", if name.contains("..") { 1 } else { 0 }));
             fs::create_dir(&case).unwrap();
-            let (mut snapshot, final_path) = Snapshot::allocate(&case).unwrap();
+            let (mut snapshot, final_path) = Snapshot::allocate(&case, "fixture".into()).unwrap();
             let mut tar = tar::Builder::new(Vec::new());
             fixture_entry(&mut tar, "DCIM/", tar::EntryType::Directory, b"");
             fixture_entry(&mut tar, name, kind, &[1; 1024]);
@@ -693,6 +840,7 @@ mod tests {
     fn preserves_regular_names_and_maps_windows_collisions() {
         let mut snapshot = Snapshot {
             stage: PathBuf::new(),
+            request: String::new(),
             paths: HashMap::new(),
             entries: Vec::new(),
             seen: HashSet::new(),
@@ -712,6 +860,15 @@ mod tests {
         ] {
             assert!(snapshot.mapped(path).starts_with("~fenrir~"));
         }
+    }
+
+    #[test]
+    fn a_resume_inventory_excludes_only_known_files() {
+        let done = HashSet::from(["DCIM/a.zip".into()]);
+        let remaining = remaining_names(b"./DCIM\0./DCIM/a.zip\0./DCIM/b\nfile\0", &["DCIM"], &done).unwrap();
+        assert_eq!(remaining, b"./DCIM\0./DCIM/b\nfile\0");
+        assert!(remaining_names(b"./DCIM\0./elsewhere\0", &["DCIM"], &done).is_err());
+        assert!(remaining_names(b"./DCIM/partial", &["DCIM"], &done).is_err());
     }
 
     #[test]
