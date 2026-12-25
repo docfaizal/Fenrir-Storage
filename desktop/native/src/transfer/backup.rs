@@ -1,6 +1,5 @@
 use super::{
-    BUFFER, Method, Transfer, belongs, direct_candidate, hash_copy, invalid, relative,
-    remote_child,
+    BUFFER, Method, Transfer, belongs, direct_candidate, hash_copy, invalid, relative, remote_child,
 };
 use crate::adb::{PRIVATE, SHARED, as_user, quote};
 use crate::browser::disk_space;
@@ -411,11 +410,11 @@ fn stream(
         .join(" ");
     let script = as_user(&format!("tar -cf - -C {} {selected}", quote(base)), root);
     connection.binary_shell(&script, false, |connection, _, input| {
-            extract_archive(input, snapshot, paths, |size| {
-                connection.check()?;
-                connection.advance(size);
-                Ok(())
-            })
+        extract_archive(input, snapshot, paths, |size| {
+            connection.check()?;
+            connection.advance(size);
+            Ok(())
+        })
     })
 }
 
@@ -589,23 +588,23 @@ fn stream_remaining(
         root,
     );
     let remaining = connection.binary_shell(&listing, false, |connection, _, output| {
-            const INVENTORY_LIMIT: usize = 64 * 1024 * 1024;
-            let mut inventory = Vec::new();
-            let mut chunk = vec![0; BUFFER];
-            loop {
-                connection.check()?;
-                let bytes = output.read(&mut chunk)?;
-                if bytes == 0 {
-                    break;
-                }
-                inventory.extend_from_slice(&chunk[..bytes]);
-                if inventory.len() > INVENTORY_LIMIT {
-                    return Err(invalid(
-                        "Android inventory exceeds the resume limit. Select smaller groups.",
-                    ));
-                }
+        const INVENTORY_LIMIT: usize = 64 * 1024 * 1024;
+        let mut inventory = Vec::new();
+        let mut chunk = vec![0; BUFFER];
+        loop {
+            connection.check()?;
+            let bytes = output.read(&mut chunk)?;
+            if bytes == 0 {
+                break;
             }
-            remaining_names(&inventory, paths, &snapshot.seen)
+            inventory.extend_from_slice(&chunk[..bytes]);
+            if inventory.len() > INVENTORY_LIMIT {
+                return Err(invalid(
+                    "Android inventory exceeds the resume limit. Select smaller groups.",
+                ));
+            }
+        }
+        remaining_names(&inventory, paths, &snapshot.seen)
     })?;
     if remaining.is_empty() {
         return Ok(());
@@ -619,29 +618,29 @@ fn stream_remaining(
         root,
     );
     connection.binary_shell(&script, true, |connection, input, output| {
-            std::thread::scope(|threads| {
-                let mut stdin = input.expect("ADB TAR list input pipe");
-                let send = threads.spawn(move || {
-                    stdin.write_all(&remaining)?;
-                    stdin.close()
-                });
-                let result = extract_archive(&mut *output, snapshot, paths, |size| {
-                    connection.check()?;
-                    connection.advance(size);
-                    Ok(())
-                });
-                if result.is_err() {
-                    output.abort();
-                }
-                let sent = send.join().expect("ADB TAR inventory writer");
-                result.and(sent)?;
-                if snapshot.seen.len() != expected {
-                    return Err(invalid(
-                        "The resumed TAR did not match the Android inventory.",
-                    ));
-                }
+        std::thread::scope(|threads| {
+            let mut stdin = input.expect("ADB TAR list input pipe");
+            let send = threads.spawn(move || {
+                stdin.write_all(&remaining)?;
+                stdin.close()
+            });
+            let result = extract_archive(&mut *output, snapshot, paths, |size| {
+                connection.check()?;
+                connection.advance(size);
                 Ok(())
-            })
+            });
+            if result.is_err() {
+                output.abort();
+            }
+            let sent = send.join().expect("ADB TAR inventory writer");
+            result.and(sent)?;
+            if snapshot.seen.len() != expected {
+                return Err(invalid(
+                    "The resumed TAR did not match the Android inventory.",
+                ));
+            }
+            Ok(())
+        })
     })
 }
 

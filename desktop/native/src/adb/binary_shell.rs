@@ -92,11 +92,19 @@ struct Activity<'a> {
 impl Activity<'_> {
     fn check(&self) -> io::Result<()> {
         if self.cancelled.load(Ordering::Relaxed) {
-            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "Transfer cancelled."));
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "Transfer cancelled.",
+            ));
         }
         let elapsed = self.start.elapsed().as_millis() as u64;
-        if elapsed.saturating_sub(self.last.load(Ordering::Relaxed)) > self.idle_limit.as_millis() as u64 {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "The Android data stream stopped responding."));
+        if elapsed.saturating_sub(self.last.load(Ordering::Relaxed))
+            > self.idle_limit.as_millis() as u64
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "The Android data stream stopped responding.",
+            ));
         }
         Ok(())
     }
@@ -108,17 +116,30 @@ struct Wire<'a> {
 }
 
 impl Wire<'_> {
-    fn wait(&mut self, mut transfer: impl FnMut(&mut TcpStream) -> io::Result<usize>) -> io::Result<usize> {
+    fn wait(
+        &mut self,
+        mut transfer: impl FnMut(&mut TcpStream) -> io::Result<usize>,
+    ) -> io::Result<usize> {
         loop {
             self.state.check()?;
             match transfer(&mut self.stream) {
                 Ok(bytes) => {
                     if bytes != 0 {
-                        self.state.last.fetch_max(self.state.start.elapsed().as_millis() as u64, Ordering::Relaxed);
+                        self.state.last.fetch_max(
+                            self.state.start.elapsed().as_millis() as u64,
+                            Ordering::Relaxed,
+                        );
                     }
                     return Ok(bytes);
                 }
-                Err(error) if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => continue,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    continue;
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -179,7 +200,10 @@ impl Read for ShellOutput<'_> {
             let mut header = [0; 5];
             self.wire.read_exact(&mut header).map_err(|error| {
                 if error.kind() == io::ErrorKind::UnexpectedEof {
-                    io::Error::new(error.kind(), "The Android data stream closed before reporting completion.")
+                    io::Error::new(
+                        error.kind(),
+                        "The Android data stream closed before reporting completion.",
+                    )
                 } else {
                     error
                 }
@@ -196,15 +220,27 @@ impl Read for ShellOutput<'_> {
                         return Ok(0);
                     }
                     let message = String::from_utf8_lossy(&self.stderr);
-                    return Err(io::Error::other(format!("Android command exited with status {}. {}", status[0], message.trim())));
+                    return Err(io::Error::other(format!(
+                        "Android command exited with status {}. {}",
+                        status[0],
+                        message.trim()
+                    )));
                 }
-                _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "ADB sent an invalid binary shell frame.")),
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "ADB sent an invalid binary shell frame.",
+                    ));
+                }
             }
         }
         let limit = self.remaining.min(bytes.len());
         let read = self.wire.read(&mut bytes[..limit])?;
         if read == 0 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "The Android data stream was interrupted."));
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "The Android data stream was interrupted.",
+            ));
         }
         self.remaining -= read;
         Ok(read)
@@ -261,11 +297,14 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let worker = thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
-            socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
             for expected in ["host:transport-id:17", "shell,v2,raw:tar -cf - ."] {
                 let mut length = [0; 4];
                 socket.read_exact(&mut length).unwrap();
-                let length = usize::from_str_radix(std::str::from_utf8(&length).unwrap(), 16).unwrap();
+                let length =
+                    usize::from_str_radix(std::str::from_utf8(&length).unwrap(), 16).unwrap();
                 let mut request = vec![0; length];
                 socket.read_exact(&mut request).unwrap();
                 assert_eq!(request, expected.as_bytes());
@@ -278,7 +317,9 @@ mod tests {
 
     fn send(socket: &mut TcpStream, id: u8, bytes: &[u8]) {
         socket.write_all(&[id]).unwrap();
-        socket.write_all(&(bytes.len() as u32).to_le_bytes()).unwrap();
+        socket
+            .write_all(&(bytes.len() as u32).to_le_bytes())
+            .unwrap();
         socket.write_all(bytes).unwrap();
     }
 
@@ -299,7 +340,14 @@ mod tests {
             send(socket, EXIT, &[0]);
         });
         let cancelled = AtomicBool::new(false);
-        let (mut output, mut input) = connect_to(address, "host:transport-id:17", "tar -cf - .", &cancelled, Duration::from_secs(3)).unwrap();
+        let (mut output, mut input) = connect_to(
+            address,
+            "host:transport-id:17",
+            "tar -cf - .",
+            &cancelled,
+            Duration::from_secs(3),
+        )
+        .unwrap();
         input.write_all(BYTES).unwrap();
         input.close().unwrap();
         let mut actual = Vec::new();
@@ -321,7 +369,14 @@ mod tests {
                 }
             });
             let cancelled = AtomicBool::new(false);
-            let (mut output, input) = connect_to(address, "host:transport-id:17", "tar -cf - .", &cancelled, Duration::from_secs(3)).unwrap();
+            let (mut output, input) = connect_to(
+                address,
+                "host:transport-id:17",
+                "tar -cf - .",
+                &cancelled,
+                Duration::from_secs(3),
+            )
+            .unwrap();
             input.close().unwrap();
             let mut bytes = Vec::new();
             let error = output.read_to_end(&mut bytes).unwrap_err();

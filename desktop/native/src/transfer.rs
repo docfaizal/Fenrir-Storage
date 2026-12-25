@@ -310,7 +310,8 @@ impl<'a> Transfer<'a> {
         consume: impl FnOnce(&mut Self, Option<ShellInput<'a>>, &mut ShellOutput<'a>) -> io::Result<T>,
     ) -> io::Result<T> {
         self.check()?;
-        let (mut output, stdin) = binary_shell::connect(&self.device, script, self.cancelled, IDLE_LIMIT)?;
+        let (mut output, stdin) =
+            binary_shell::connect(&self.device, script, self.cancelled, IDLE_LIMIT)?;
         let stdin = if input {
             Some(stdin)
         } else {

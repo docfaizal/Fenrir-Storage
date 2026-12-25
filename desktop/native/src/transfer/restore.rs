@@ -488,7 +488,11 @@ fn stream(session: &mut Transfer<'_>, plan: &mut [Item], stage: &str) -> io::Res
     })
 }
 
-fn write_archive(session: &mut Transfer<'_>, plan: &mut [Item], input: ShellInput<'_>) -> io::Result<()> {
+fn write_archive(
+    session: &mut Transfer<'_>,
+    plan: &mut [Item],
+    input: ShellInput<'_>,
+) -> io::Result<()> {
     let mut tar = tar::Builder::new(io::BufWriter::with_capacity(BUFFER, input));
     for item in plan.iter_mut().filter(|item| !item.skip) {
         session.check()?;
@@ -522,12 +526,18 @@ fn write_archive(session: &mut Transfer<'_>, plan: &mut [Item], input: ShellInpu
             };
             tar.append(&header, &mut content)?;
             if read != item.size || file.into_inner().metadata()?.len() != item.size {
-                return Err(io::Error::other(format!("Windows source changed: {}", item.path.display())));
+                return Err(io::Error::other(format!(
+                    "Windows source changed: {}",
+                    item.path.display()
+                )));
             }
             store_digest(item, format!("{:x}", hasher.finalize()))?;
         }
     }
-    tar.into_inner()?.into_inner().map_err(|error| error.into_error())?.close()
+    tar.into_inner()?
+        .into_inner()
+        .map_err(|error| error.into_error())?
+        .close()
 }
 
 fn set_name(
