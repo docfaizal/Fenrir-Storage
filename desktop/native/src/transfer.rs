@@ -111,23 +111,52 @@ impl<'a> Transfer<'a> {
             .into_iter()
             .find(|device| device.serial == transfer.device.serial)
             .ok_or_else(|| denied("The selected device disconnected."))?;
-        if device.state != DeviceState::Authorized || device.transport != transfer.device.transport {
-            return Err(denied("The device authorization or transport changed. Refresh and retry."));
+        if device.state != DeviceState::Authorized || device.transport != transfer.device.transport
+        {
+            return Err(denied(
+                "The device authorization or transport changed. Refresh and retry.",
+            ));
         }
         transfer.device = device;
         match job {
-            Job::Backup { root, selection, destination, verify_source } => {
+            Job::Backup {
+                root,
+                selection,
+                destination,
+                verify_source,
+            } => {
                 if root {
-                    let caps = transfer.adb.probe(&transfer.device, &mut RootChecks::default())?;
+                    let caps = transfer
+                        .adb
+                        .probe(&transfer.device, &mut RootChecks::default())?;
                     if !caps.private || !caps.tar {
-                        return Err(denied("Root/TAR or direct rooted storage is no longer available."));
+                        return Err(denied(
+                            "Root/TAR or direct rooted storage is no longer available.",
+                        ));
                     }
                 }
-                backup::run(&mut transfer, root, &selection, &destination, method, verify_source)
+                backup::run(
+                    &mut transfer,
+                    root,
+                    &selection,
+                    &destination,
+                    method,
+                    verify_source,
+                )
             }
-            Job::Restore { source, selection, destination, conflict } => {
-                restore::run(&mut transfer, &source, &selection, &destination, method, conflict)
-            }
+            Job::Restore {
+                source,
+                selection,
+                destination,
+                conflict,
+            } => restore::run(
+                &mut transfer,
+                &source,
+                &selection,
+                &destination,
+                method,
+                conflict,
+            ),
         }
     }
 
@@ -158,7 +187,10 @@ impl<'a> Transfer<'a> {
 
     fn check(&self) -> io::Result<()> {
         if self.cancelled.load(Ordering::Relaxed) {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "Transfer cancelled."));
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Transfer cancelled.",
+            ));
         }
         Ok(())
     }
@@ -167,7 +199,13 @@ impl<'a> Transfer<'a> {
         &mut self,
         args: &[&str],
         input: bool,
-        run: impl FnOnce(&mut Self, Option<ChildStdin>, &mut ChildStdout, &AtomicU64, Instant) -> io::Result<T>,
+        run: impl FnOnce(
+            &mut Self,
+            Option<ChildStdin>,
+            &mut ChildStdout,
+            &AtomicU64,
+            Instant,
+        ) -> io::Result<T>,
     ) -> io::Result<T> {
         self.check()?;
         let mut args_for_device = vec!["-s", self.device.serial.as_str()];
@@ -175,7 +213,9 @@ impl<'a> Transfer<'a> {
             args_for_device.extend(["-t", transport]);
         }
         args_for_device.extend_from_slice(args);
-        let mut child = self.adb.command(&args_for_device)
+        let mut child = self
+            .adb
+            .command(&args_for_device)
             .stdin(if input { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -195,8 +235,14 @@ impl<'a> Transfer<'a> {
                         return Ok(status);
                     }
                     let stopping = cancelled.load(Ordering::Relaxed)
-                        || start.elapsed().as_millis() as u64 > activity.load(Ordering::Relaxed) + IDLE_LIMIT.as_millis() as u64;
-                    if stopping || !matches!(signal.recv_timeout(Duration::from_millis(100)), Err(RecvTimeoutError::Timeout) | Ok(true)) {
+                        || start.elapsed().as_millis() as u64
+                            > activity.load(Ordering::Relaxed) + IDLE_LIMIT.as_millis() as u64;
+                    if stopping
+                        || !matches!(
+                            signal.recv_timeout(Duration::from_millis(100)),
+                            Err(RecvTimeoutError::Timeout) | Ok(true)
+                        )
+                    {
                         let _ = child.kill();
                         return child.wait();
                     }
@@ -212,7 +258,10 @@ impl<'a> Transfer<'a> {
             let message = messages.join().expect("ADB error reader")?;
             self.check()?;
             if let Err(error) = &result
-                && !matches!(error.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof)
+                && !matches!(
+                    error.kind(),
+                    io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof
+                )
             {
                 return result;
             }
@@ -280,8 +329,14 @@ fn denied(message: &str) -> io::Error {
 }
 
 fn relative(path: &str) -> io::Result<&str> {
-    if path.is_empty() || path.split('/').any(|part| matches!(part, "" | "." | "..") || part.contains('\0')) {
-        return Err(invalid("A file path is empty, absolute or traverses its directory."));
+    if path.is_empty()
+        || path
+            .split('/')
+            .any(|part| matches!(part, "" | "." | "..") || part.contains('\0'))
+    {
+        return Err(invalid(
+            "A file path is empty, absolute or traverses its directory.",
+        ));
     }
     Ok(path)
 }
@@ -294,14 +349,20 @@ fn remote_child<'a>(base: &str, path: &'a str) -> io::Result<&'a str> {
 }
 
 fn belongs(path: &str, parent: &str) -> bool {
-    path == parent || path.strip_prefix(parent).is_some_and(|suffix| suffix.starts_with('/'))
+    path == parent
+        || path
+            .strip_prefix(parent)
+            .is_some_and(|suffix| suffix.starts_with('/'))
 }
 
 fn direct_candidate(path: &str, bytes: u64) -> bool {
     let extension = path.rsplit_once('.').map_or("", |(_, ext)| ext);
     bytes >= 64 * 1024 * 1024
-        && ["zip", "gz", "xz", "zst", "7z", "img", "rar", "apk", "mp4", "mkv", "tar"]
-            .iter().any(|candidate| extension.eq_ignore_ascii_case(candidate))
+        && [
+            "zip", "gz", "xz", "zst", "7z", "img", "rar", "apk", "mp4", "mkv", "tar",
+        ]
+        .iter()
+        .any(|candidate| extension.eq_ignore_ascii_case(candidate))
 }
 
 #[cfg(test)]
@@ -313,16 +374,23 @@ mod tests {
         for unsafe_path in ["", "/etc/hosts", "a//b", "a/../b", "./a", "a\0b"] {
             assert!(relative(unsafe_path).is_err());
         }
-        assert_eq!(remote_child("/storage/emulated/0", "/storage/emulated/0/照片") .unwrap(), "照片");
+        assert_eq!(
+            remote_child("/storage/emulated/0", "/storage/emulated/0/照片").unwrap(),
+            "照片"
+        );
         assert!(!belongs("photo-extra/a", "photo"));
     }
 
     #[test]
     fn streaming_digest_is_independent_of_buffer_boundaries() {
         let mut output = Vec::new();
-        let (length, digest) = hash_copy(&mut &b"abc"[..], &mut output, &mut [0; 2], |_| Ok(())).unwrap();
+        let (length, digest) =
+            hash_copy(&mut &b"abc"[..], &mut output, &mut [0; 2], |_| Ok(())).unwrap();
         assert_eq!(length, 3);
         assert_eq!(output, b"abc");
-        assert_eq!(digest, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(
+            digest,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 }

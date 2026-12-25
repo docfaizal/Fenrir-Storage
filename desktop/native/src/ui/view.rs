@@ -445,15 +445,26 @@ impl Fenrir {
     fn transfer_unavailable(&self, restore: bool) -> Option<&'static str> {
         if self.transfer_cancel.is_some() {
             Some("Wait for the active transfer to finish or cancel it.")
-        } else if self.probe_pending || !self.device().is_some_and(|device| device.state == DeviceState::Authorized) {
+        } else if self.probe_pending
+            || !self
+                .device()
+                .is_some_and(|device| device.state == DeviceState::Authorized)
+        {
             Some("Choose an authorized Android device and wait for its capability check.")
-        } else if self.current_windows().is_none_or(|path| path.as_os_str().is_empty()) {
+        } else if self
+            .current_windows()
+            .is_none_or(|path| path.as_os_str().is_empty())
+        {
             Some("Open a Windows directory first.")
-        } else if self.android.nodes.get(self.android.current).is_none() || self.capabilities.is_none() {
+        } else if self.android.nodes.get(self.android.current).is_none()
+            || self.capabilities.is_none()
+        {
             Some("Open an accessible Android storage location.")
         } else if restore && self.use_root {
             Some("Switch to shared storage to restore using Android's normal permissions.")
-        } else if restore && self.windows.roots.is_empty() || !restore && self.android.roots.is_empty() {
+        } else if restore && self.windows.roots.is_empty()
+            || !restore && self.android.roots.is_empty()
+        {
             Some("Check the files or folders in the source pane first.")
         } else {
             None
@@ -461,7 +472,9 @@ impl Fenrir {
     }
 
     fn transfer_options(&mut self, context: &Context) {
-        let Some(restore) = self.transfer_prompt else { return; };
+        let Some(restore) = self.transfer_prompt else {
+            return;
+        };
         let mut open = true;
         let mut start = false;
         let mut cancel = false;
@@ -505,8 +518,12 @@ impl Fenrir {
                         "Start with the selected items, destination and settings shown above.", disabled.unwrap_or_default()).clicked();
                 });
             });
-        if !open || cancel || start { self.transfer_prompt = None; }
-        if start { self.start_transfer(restore, context); }
+        if !open || cancel || start {
+            self.transfer_prompt = None;
+        }
+        if start {
+            self.start_transfer(restore, context);
+        }
     }
 
     fn overlays(&mut self, context: &Context) {
@@ -1187,7 +1204,13 @@ fn pane_footer<K: Clone + Eq + std::hash::Hash>(
     actions
 }
 
-fn transfer_arrow(ui: &mut Ui, label: &str, reverse: bool, enabled: bool, help: &str) -> egui::Response {
+fn transfer_arrow(
+    ui: &mut Ui,
+    label: &str,
+    reverse: bool,
+    enabled: bool,
+    help: &str,
+) -> egui::Response {
     let response = ui
         .add_enabled(enabled, egui::Button::new("").min_size(vec2(110.0, 29.0)))
         .on_hover_text(help)

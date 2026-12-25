@@ -363,20 +363,47 @@ impl Fenrir {
     }
 
     fn start_transfer(&mut self, restore: bool, context: &egui::Context) {
-        let Some(device) = self.device().filter(|device| device.state == DeviceState::Authorized).cloned() else { return; };
-        let Some(windows) = self.windows.nodes.get(self.windows.current).map(|node| node.entry.path.clone()).filter(|path| !path.as_os_str().is_empty()) else { return; };
+        let Some(device) = self
+            .device()
+            .filter(|device| device.state == DeviceState::Authorized)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(windows) = self
+            .windows
+            .nodes
+            .get(self.windows.current)
+            .map(|node| node.entry.path.clone())
+            .filter(|path| !path.as_os_str().is_empty())
+        else {
+            return;
+        };
         let job = if restore {
-            let Some(android) = self.android.nodes.get(self.android.current).map(|node| node.entry.path.clone()) else { return; };
+            let Some(android) = self
+                .android
+                .nodes
+                .get(self.android.current)
+                .map(|node| node.entry.path.clone())
+            else {
+                return;
+            };
             Job::Restore {
                 source: windows,
-                selection: selected_paths(&self.windows).into_iter().map(|(path, _)| path).collect(),
+                selection: selected_paths(&self.windows)
+                    .into_iter()
+                    .map(|(path, _)| path)
+                    .collect(),
                 destination: android,
                 conflict: self.conflict,
             }
         } else {
             Job::Backup {
                 root: self.use_root,
-                selection: selected_paths(&self.android).into_iter().map(|(path, _)| path).collect(),
+                selection: selected_paths(&self.android)
+                    .into_iter()
+                    .map(|(path, _)| path)
+                    .collect(),
                 destination: windows,
                 verify_source: self.verify_source,
             }
@@ -393,7 +420,8 @@ impl Fenrir {
                 if tx.try_send(Event::TransferProgress(progress)).is_ok() {
                     context.request_repaint();
                 }
-            }).map_err(|error| error.to_string());
+            })
+            .map_err(|error| error.to_string());
             worker::publish(&tx, &context, Event::TransferFinished(result));
         });
     }
@@ -723,6 +751,12 @@ fn set_size<K>(tree: &mut Tree<K>, revision: u64, result: &Result<u64, String>) 
 impl eframe::App for Fenrir {
     fn update(&mut self, context: &egui::Context, frame: &mut eframe::Frame) {
         self.consume();
+        if let Some(cancel) = &self.transfer_cancel
+            && context.input(|input| input.viewport().close_requested())
+        {
+            context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            cancel.store(true, Ordering::Relaxed);
+        }
         self.show(context, frame);
     }
 }

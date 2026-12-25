@@ -2,6 +2,7 @@ use super::backup::Stamp;
 use super::{BUFFER, Conflict, Method, Transfer, belongs, denied, direct_candidate, hash_copy, invalid, note, relative, remote_child};
 use crate::adb::{SHARED, quote};
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -13,6 +14,7 @@ struct Item {
     size: u64,
     directory: bool,
     stamp: Stamp,
+    keep_directory_time: bool,
     digest: Option<String>,
     skip: bool,
 }
@@ -95,6 +97,13 @@ fn collect(session: &Transfer<'_>, root: &Path, selection: &[PathBuf]) -> io::Re
     let mut plan = Vec::new();
     let mut pending = Vec::new();
     for path in selection.iter().rev() {
+        if !path.starts_with(root) {
+            return Err(invalid("Selection includes an item outside the current Windows folder."));
+        }
+        if let Some((snapshot, selected)) = find_manifest(path)? {
+            plan.extend(manifest_items(session, &snapshot, &selected)?);
+            continue;
+        }
         let name = path.strip_prefix(root).map_err(|_| invalid("Selection includes an item outside the current Windows folder."))?;
         if name.as_os_str().is_empty() {
             let name = path.file_name().and_then(|name| name.to_str()).ok_or_else(|| invalid("Select items inside the Windows directory."))?;
@@ -123,9 +132,85 @@ fn collect(session: &Transfer<'_>, root: &Path, selection: &[PathBuf]) -> io::Re
                 pending.push((child.path(), format!("{name}/{}", relative(leaf)?)));
             }
         }
-        plan.push(Item { name, path, size: if metadata.is_file() { metadata.len() } else { 0 }, directory: metadata.is_dir(), stamp, digest: None, skip: false });
+        plan.push(Item { name, path, size: if metadata.is_file() { metadata.len() } else { 0 }, directory: metadata.is_dir(), stamp, keep_directory_time: false, digest: None, skip: false });
     }
+    let mut names = HashSet::new();
+    if plan.is_empty() || plan.iter().any(|item| !names.insert(item.name.clone())) {
+        return Err(invalid("The selection has no restorable items or contains overlapping paths."));
+    }
+    let mut parents = BTreeMap::new();
+    for item in &plan {
+        let mut name = item.name.as_str();
+        while let Some((parent, _)) = name.rsplit_once('/') {
+            if !names.contains(parent) {
+                parents.entry(parent.to_string()).or_insert_with(|| Item {
+                    name: parent.to_string(), path: PathBuf::new(), size: 0, directory: true,
+                    stamp: Stamp::seconds(0), keep_directory_time: true, digest: None, skip: false,
+                });
+            }
+            name = parent;
+        }
+    }
+    plan.extend(parents.into_values());
+    plan.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     Ok(plan)
+}
+
+fn find_manifest(path: &Path) -> io::Result<Option<(PathBuf, PathBuf)>> {
+    for folder in path.ancestors() {
+        let selected = if path == folder { PathBuf::new() } else if let Ok(path) = path.strip_prefix(folder.join("files")) {
+            path.to_path_buf()
+        } else {
+            continue;
+        };
+        match folder.join("fenrir-manifest.json").symlink_metadata() {
+            Ok(metadata) if metadata.is_file() && !is_link(&metadata) => return Ok(Some((folder.into(), selected))),
+            Ok(_) => return Err(invalid("The Fenrir manifest is not a regular file.")),
+            Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => (),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
+}
+
+fn manifest_items(session: &Transfer<'_>, snapshot: &Path, selected: &Path) -> io::Result<Vec<Item>> {
+    let file = File::open(snapshot.join("fenrir-manifest.json"))?;
+    if file.metadata()?.len() > 64 * 1024 * 1024 {
+        return Err(invalid("The selected backup manifest exceeds the supported size."));
+    }
+    let manifest: serde_json::Value = serde_json::from_reader(io::BufReader::new(file))?;
+    if manifest["version"].as_u64() != Some(1) || manifest["status"].as_str() != Some("complete")
+        || manifest["destination_verified"].as_bool() != Some(true)
+    {
+        return Err(invalid("The backup manifest is incomplete, unverified or an unsupported version."));
+    }
+    let contents = snapshot.join("files").canonicalize()?;
+    if !contents.starts_with(snapshot.canonicalize()?) { return Err(invalid("The backup content folder redirects outside the snapshot.")); }
+    let entries = manifest["entries"].as_array().ok_or_else(|| invalid("The backup manifest has no entries."))?;
+    let mut items = Vec::new();
+    for record in entries {
+        session.check()?;
+        let name = relative(record["path"].as_str().ok_or_else(|| invalid("Missing Android path in the manifest."))?)?;
+        let stored = relative(record["stored_path"].as_str().ok_or_else(|| invalid("Missing Windows path in the manifest."))?)?;
+        if !stored.split('/').all(super::backup::windows_name_or_mapping) { return Err(invalid("Unsafe Windows path in the manifest.")); }
+        if !Path::new(stored).starts_with(selected) { continue; }
+        let path = contents.join(stored);
+        let metadata = path.symlink_metadata()?;
+        if is_link(&metadata) || !path.canonicalize()?.starts_with(&contents) { return Err(invalid("A manifest entry redirects outside its backup.")); }
+        let bytes = record["bytes"].as_u64().ok_or_else(|| invalid("Missing entry size in the manifest."))?;
+        let (directory, digest) = match (record["kind"].as_str(), record["sha256"].as_str()) {
+            (Some("directory"), None) if metadata.is_dir() => (true, None),
+            (Some("file"), Some(hash)) if metadata.is_file() && metadata.len() == bytes && hash.len() == 64
+                && hash.bytes().all(|c| c.is_ascii_hexdigit()) => (false, Some(hash.to_ascii_lowercase())),
+            _ => return Err(invalid("A backed-up file or directory does not match its manifest entry.")),
+        };
+        let mut stamp = Stamp::seconds(record["modified_seconds"].as_i64().ok_or_else(|| invalid("Missing timestamp in the manifest."))?);
+        stamp.nanos = record["modified_nanoseconds"].as_u64().filter(|nanos| *nanos < 1_000_000_000)
+            .ok_or_else(|| invalid("Invalid timestamp precision in the manifest."))? as u32;
+        items.push(Item { name: name.into(), path, size: bytes, directory, stamp, keep_directory_time: false, digest, skip: false });
+    }
+    if items.is_empty() { return Err(invalid("The completed manifest does not contain the selected files.")); }
+    Ok(items)
 }
 
 fn is_link(metadata: &Metadata) -> bool {
@@ -156,7 +241,7 @@ fn preflight(session: &mut Transfer<'_>, plan: &mut [Item], destination: &str, c
                 Conflict::Resume => {
                     let (_, digest) = hash_copy(&mut File::open(&item.path)?, &mut io::sink(), &mut buffer, |_| session.check())?;
                     commands.push_str(&format!("h=$(sha256sum < \"$p\") && [ \"${{h%% *}}\" = {digest} ] || {{ echo \"Existing file differs: $p\" >&2; exit 1; }}; printf '%s\\n' {index}; "));
-                    item.digest = Some(digest);
+                    store_digest(item, digest)?;
                 }
             }
             commands.push_str("fi; ");
@@ -301,14 +386,14 @@ fn verify_and_publish(session: &mut Transfer<'_>, plan: &[Item], stage: &str, de
         flush(session, &mut commands, false)?;
     }
     flush(session, &mut commands, true)?;
-    for item in plan.iter().rev() {
+    for item in plan.iter().rev().filter(|item| !item.keep_directory_time) {
         let path = quote(&format!("{destination}/{}", item.name));
         let seconds = item.stamp.seconds;
         let touch_seconds = if seconds < 0 && item.stamp.nanos > 0 { seconds + 1 } else { seconds };
         let mut fractional = item.stamp.nanos;
         if seconds < 0 && fractional > 0 { fractional = 1_000_000_000 - fractional; }
         let sign = if seconds < 0 && touch_seconds == 0 { "-" } else { "" };
-        commands.push_str(&format!("p={path}; [ ! -L \"$p\" ] && [ \"$(realpath \"$p\" && printf .)\" = \"$(printf '%s\\n.' \"$p\")\" ] && {{ touch -m -d '@{sign}{touch_seconds}.{fractional:09}' \"$p\" 2>/dev/null || touch -m -d '@{seconds}' \"$p\"; }} && [ \"$(stat -c %Y \"$p\")\" = {seconds} ] || {{ echo \"Could not restore or verify the timestamp: $p\" >&2; exit 1; }}; "));
+        commands.push_str(&format!("p={path}; [ ! -L \"$p\" ] && [ -e \"$p\" ] && [ \"$(realpath \"$p\" && printf .)\" = \"$(printf '%s\\n.' \"$p\")\" ] && {{ touch -c -m -d '@{sign}{touch_seconds}.{fractional:09}' \"$p\" 2>/dev/null || touch -c -m -d '@{seconds}' \"$p\"; }} && [ \"$(stat -c %Y \"$p\")\" = {seconds} ] || {{ echo \"Could not restore or verify the timestamp: $p\" >&2; exit 1; }}; "));
         flush(session, &mut commands, false)?;
     }
     flush(session, &mut commands, true)

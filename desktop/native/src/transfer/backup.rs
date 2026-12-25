@@ -5,7 +5,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, FileTimes};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -136,6 +136,12 @@ fn windows_name(part: &str) -> bool {
         && !part.chars().any(|c| c <= '\u{1f}' || "<>:\"/\\|?*".contains(c))
         && !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
         && !device_number("COM") && !device_number("LPT")
+}
+
+pub(super) fn windows_name_or_mapping(part: &str) -> bool {
+    windows_name(part) || part.strip_prefix("~fenrir~").is_some_and(|hash| {
+        hash.len() == 64 && hash.bytes().all(|c| c.is_ascii_hexdigit())
+    })
 }
 
 pub(super) fn run(
