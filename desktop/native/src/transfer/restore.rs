@@ -1,5 +1,8 @@
 use super::backup::Stamp;
-use super::{BUFFER, Conflict, Method, Transfer, belongs, denied, direct_candidate, hash_copy, invalid, note, relative, remote_child};
+use super::{
+    BUFFER, Conflict, Method, Transfer, belongs, denied, direct_candidate, hash_copy, invalid,
+    note, relative, remote_child,
+};
 use crate::adb::{SHARED, quote};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
@@ -27,15 +30,26 @@ pub(super) fn run(
     requested: Method,
     conflict: Conflict,
 ) -> io::Result<String> {
-    if selection.is_empty() { return Err(invalid("Select Windows files or folders first.")); }
-    if destination != SHARED { remote_child(SHARED, destination)?; }
+    if selection.is_empty() {
+        return Err(invalid("Select Windows files or folders first."));
+    }
+    if destination != SHARED {
+        remote_child(SHARED, destination)?;
+    }
     allowed(destination)?;
     session.phase("Planning restore", None);
     let mut plan = collect(session, root, selection)?;
-    let total = plan.iter().filter(|item| !item.directory).try_fold(0u64, |bytes, item| {
-        bytes.checked_add(item.size).ok_or_else(|| invalid("Selection size is too large."))
-    })?;
-    for item in &plan { allowed(&format!("{destination}/{}", item.name))?; }
+    let total = plan
+        .iter()
+        .filter(|item| !item.directory)
+        .try_fold(0u64, |bytes, item| {
+            bytes
+                .checked_add(item.size)
+                .ok_or_else(|| invalid("Selection size is too large."))
+        })?;
+    for item in &plan {
+        allowed(&format!("{destination}/{}", item.name))?;
+    }
     let single = plan.len() == 1 && !plan[0].directory;
     let method = match requested {
         Method::Auto if single && direct_candidate(&plan[0].name, plan[0].size) => Method::Direct,
@@ -43,52 +57,87 @@ pub(super) fn run(
         method => method,
     };
     if method == Method::Direct && !single {
-        return Err(invalid("Direct restore requires one regular file. Use TAR stream for folders."));
+        return Err(invalid(
+            "Direct restore requires one regular file. Use TAR stream for folders.",
+        ));
     }
     let folder = quote(destination);
-    let check = format!("p={folder}; [ -d \"$p\" ] && [ -w \"$p\" ] && [ \"$(realpath \"$p\" && printf .)\" = \"$(printf '%s\\n.' \"$p\")\" ] || {{ echo 'Android destination is inaccessible or redirects elsewhere.' >&2; exit 1; }}; df -Pk \"$p\"; ");
+    let check = format!(
+        "p={folder}; [ -d \"$p\" ] && [ -w \"$p\" ] && [ \"$(realpath \"$p\" && printf .)\" = \"$(printf '%s\\n.' \"$p\")\" ] || {{ echo 'Android destination is inaccessible or redirects elsewhere.' >&2; exit 1; }}; df -Pk \"$p\"; "
+    );
     let free = session.shell(&check)?;
     let free = String::from_utf8_lossy(&free);
-    let available = free.lines().nth(1).and_then(|line| line.split_whitespace().nth(3))
-        .and_then(|count| count.parse::<u64>().ok()).and_then(|count| count.checked_mul(1024));
+    let available = free
+        .lines()
+        .nth(1)
+        .and_then(|line| line.split_whitespace().nth(3))
+        .and_then(|count| count.parse::<u64>().ok())
+        .and_then(|count| count.checked_mul(1024));
     preflight(session, &mut plan, destination, conflict)?;
-    let skipped: u64 = plan.iter().filter(|item| item.skip).map(|item| item.size).sum();
+    let skipped: u64 = plan
+        .iter()
+        .filter(|item| item.skip)
+        .map(|item| item.size)
+        .sum();
     if available.is_some_and(|free| free < total.saturating_sub(skipped)) {
-        return Err(io::Error::other("The Android destination has insufficient free space for staging."));
+        return Err(io::Error::other(
+            "The Android destination has insufficient free space for staging.",
+        ));
     }
     let reply = session.shell(&format!("umask 077; mktemp -d {}/.fenrir-XXXXXXXX", folder))?;
     let stage = String::from_utf8(reply).map_err(io::Error::other)?;
-    let stage = stage.strip_suffix('\n').ok_or_else(|| invalid("Invalid Android staging reply."))?;
+    let stage = stage
+        .strip_suffix('\n')
+        .ok_or_else(|| invalid("Invalid Android staging reply."))?;
     let prefix = format!("{destination}/.fenrir-");
-    if !stage.strip_prefix(&prefix).is_some_and(|suffix| suffix.len() == 8 && suffix.bytes().all(|c| c.is_ascii_alphanumeric())) {
+    if !stage.strip_prefix(&prefix).is_some_and(|suffix| {
+        suffix.len() == 8 && suffix.bytes().all(|c| c.is_ascii_alphanumeric())
+    }) {
         return Err(invalid("Android created an unexpected staging path."));
     }
     let result: io::Result<String> = (|| {
         session.phase("Restoring", Some(total.saturating_sub(skipped)));
         match method {
             Method::Tar => stream(session, &mut plan, stage)?,
-            Method::Direct => if !plan[0].skip { direct(session, &mut plan[0], stage)?; },
+            Method::Direct => {
+                if !plan[0].skip {
+                    direct(session, &mut plan[0], stage)?;
+                }
+            }
             Method::Auto => unreachable!(),
         }
         session.phase("Verifying staged data", None);
         verify_and_publish(session, &plan, stage, destination, conflict)?;
-        Ok(format!("Restore verified · {} item(s), {} file(s) resumed", plan.len(), plan.iter().filter(|item| item.skip).count()))
+        Ok(format!(
+            "Restore verified · {} item(s), {} file(s) resumed",
+            plan.len(),
+            plan.iter().filter(|item| item.skip).count()
+        ))
     })();
     match result {
         Ok(message) => {
             session.shell(&format!("rm -r -- {}", quote(stage)))?;
             Ok(message)
         }
-        Err(error) => Err(io::Error::new(error.kind(), format!("{error} The restore may be incomplete. Staging: {stage}. Use Resume matching files to retry."))),
+        Err(error) => Err(io::Error::new(
+            error.kind(),
+            format!(
+                "{error} The restore may be incomplete. Staging: {stage}. Use Resume matching files to retry."
+            ),
+        )),
     }
 }
 
 fn allowed(path: &str) -> io::Result<()> {
     if belongs(path, &format!("{SHARED}/Android/data")) {
-        return Err(denied("Android/data requires a separate app-aware restore; Fenrir will not write it as root."));
+        return Err(denied(
+            "Android/data requires a separate app-aware restore; Fenrir will not write it as root.",
+        ));
     }
     if belongs(path, &format!("{SHARED}/Android/obb")) {
-        return Err(denied("Android/obb requires a separate app-aware restore; Fenrir will not write it as root."));
+        return Err(denied(
+            "Android/obb requires a separate app-aware restore; Fenrir will not write it as root.",
+        ));
     }
     Ok(())
 }
@@ -98,45 +147,86 @@ fn collect(session: &Transfer<'_>, root: &Path, selection: &[PathBuf]) -> io::Re
     let mut pending = Vec::new();
     for path in selection.iter().rev() {
         if !path.starts_with(root) {
-            return Err(invalid("Selection includes an item outside the current Windows folder."));
+            return Err(invalid(
+                "Selection includes an item outside the current Windows folder.",
+            ));
         }
         if let Some((snapshot, selected)) = find_manifest(path)? {
             plan.extend(manifest_items(session, &snapshot, &selected)?);
             continue;
         }
-        let name = path.strip_prefix(root).map_err(|_| invalid("Selection includes an item outside the current Windows folder."))?;
+        let name = path.strip_prefix(root).map_err(|_| {
+            invalid("Selection includes an item outside the current Windows folder.")
+        })?;
         if name.as_os_str().is_empty() {
-            let name = path.file_name().and_then(|name| name.to_str()).ok_or_else(|| invalid("Select items inside the Windows directory."))?;
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| invalid("Select items inside the Windows directory."))?;
             pending.push((path.clone(), relative(name)?.to_string()));
             continue;
         }
-        let name = name.components().map(|part| part.as_os_str().to_str().ok_or_else(|| invalid("A Windows filename is not Unicode.")))
-            .collect::<io::Result<Vec<_>>>()?.join("/");
+        let name = name
+            .components()
+            .map(|part| {
+                part.as_os_str()
+                    .to_str()
+                    .ok_or_else(|| invalid("A Windows filename is not Unicode."))
+            })
+            .collect::<io::Result<Vec<_>>>()?
+            .join("/");
         pending.push((path.clone(), relative(&name)?.to_string()));
     }
     let root_canonical = root.canonicalize()?;
     while let Some((path, name)) = pending.pop() {
         session.check()?;
         let metadata = path.symlink_metadata()?;
-        if is_link(&metadata) || !path.canonicalize()?.starts_with(&root_canonical) || !(metadata.is_file() || metadata.is_dir()) {
-            return Err(io::Error::other(format!("Unsupported link, redirected path or special file: {}", path.display())));
+        if is_link(&metadata)
+            || !path.canonicalize()?.starts_with(&root_canonical)
+            || !(metadata.is_file() || metadata.is_dir())
+        {
+            return Err(io::Error::other(format!(
+                "Unsupported link, redirected path or special file: {}",
+                path.display()
+            )));
         }
-        let modified = metadata.modified()?.duration_since(UNIX_EPOCH).map_err(io::Error::other)?;
-        let mut stamp = Stamp::seconds(i64::try_from(modified.as_secs()).map_err(io::Error::other)?);
+        let modified = metadata
+            .modified()?
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?;
+        let mut stamp =
+            Stamp::seconds(i64::try_from(modified.as_secs()).map_err(io::Error::other)?);
         stamp.nanos = modified.subsec_nanos();
         if metadata.is_dir() {
             for child in fs::read_dir(&path)? {
                 let child = child?;
                 let leaf = child.file_name();
-                let leaf = leaf.to_str().ok_or_else(|| invalid("A Windows filename is not Unicode."))?;
+                let leaf = leaf
+                    .to_str()
+                    .ok_or_else(|| invalid("A Windows filename is not Unicode."))?;
                 pending.push((child.path(), format!("{name}/{}", relative(leaf)?)));
             }
         }
-        plan.push(Item { name, path, size: if metadata.is_file() { metadata.len() } else { 0 }, directory: metadata.is_dir(), stamp, keep_directory_time: false, digest: None, skip: false });
+        plan.push(Item {
+            name,
+            path,
+            size: if metadata.is_file() {
+                metadata.len()
+            } else {
+                0
+            },
+            directory: metadata.is_dir(),
+            stamp,
+            keep_directory_time: false,
+            digest: None,
+            skip: false,
+        });
     }
     let mut names = HashSet::new();
     if plan.is_empty() || plan.iter().any(|item| !names.insert(item.name.clone())) {
-        return Err(invalid("The selection has no restorable items or contains overlapping paths."));
+        return Err(invalid(
+            "The selection has no restorable items or contains overlapping paths.",
+        ));
     }
     let mut parents = BTreeMap::new();
     for item in &plan {
@@ -144,8 +234,14 @@ fn collect(session: &Transfer<'_>, root: &Path, selection: &[PathBuf]) -> io::Re
         while let Some((parent, _)) = name.rsplit_once('/') {
             if !names.contains(parent) {
                 parents.entry(parent.to_string()).or_insert_with(|| Item {
-                    name: parent.to_string(), path: PathBuf::new(), size: 0, directory: true,
-                    stamp: Stamp::seconds(0), keep_directory_time: true, digest: None, skip: false,
+                    name: parent.to_string(),
+                    path: PathBuf::new(),
+                    size: 0,
+                    directory: true,
+                    stamp: Stamp::seconds(0),
+                    keep_directory_time: true,
+                    digest: None,
+                    skip: false,
                 });
             }
             name = parent;
@@ -158,58 +254,130 @@ fn collect(session: &Transfer<'_>, root: &Path, selection: &[PathBuf]) -> io::Re
 
 fn find_manifest(path: &Path) -> io::Result<Option<(PathBuf, PathBuf)>> {
     for folder in path.ancestors() {
-        let selected = if path == folder { PathBuf::new() } else if let Ok(path) = path.strip_prefix(folder.join("files")) {
+        let selected = if path == folder {
+            PathBuf::new()
+        } else if let Ok(path) = path.strip_prefix(folder.join("files")) {
             path.to_path_buf()
         } else {
             continue;
         };
         match folder.join("fenrir-manifest.json").symlink_metadata() {
-            Ok(metadata) if metadata.is_file() && !is_link(&metadata) => return Ok(Some((folder.into(), selected))),
+            Ok(metadata) if metadata.is_file() && !is_link(&metadata) => {
+                return Ok(Some((folder.into(), selected)));
+            }
             Ok(_) => return Err(invalid("The Fenrir manifest is not a regular file.")),
-            Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => (),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => continue,
             Err(error) => return Err(error),
         }
     }
     Ok(None)
 }
 
-fn manifest_items(session: &Transfer<'_>, snapshot: &Path, selected: &Path) -> io::Result<Vec<Item>> {
+fn manifest_items(
+    session: &Transfer<'_>,
+    snapshot: &Path,
+    selected: &Path,
+) -> io::Result<Vec<Item>> {
     let file = File::open(snapshot.join("fenrir-manifest.json"))?;
     if file.metadata()?.len() > 64 * 1024 * 1024 {
-        return Err(invalid("The selected backup manifest exceeds the supported size."));
+        return Err(invalid(
+            "The selected backup manifest exceeds the supported size.",
+        ));
     }
     let manifest: serde_json::Value = serde_json::from_reader(io::BufReader::new(file))?;
-    if manifest["version"].as_u64() != Some(1) || manifest["status"].as_str() != Some("complete")
+    if manifest["version"].as_u64() != Some(1)
+        || manifest["status"].as_str() != Some("complete")
         || manifest["destination_verified"].as_bool() != Some(true)
     {
-        return Err(invalid("The backup manifest is incomplete, unverified or an unsupported version."));
+        return Err(invalid(
+            "The backup manifest is incomplete, unverified or an unsupported version.",
+        ));
     }
     let contents = snapshot.join("files").canonicalize()?;
-    if !contents.starts_with(snapshot.canonicalize()?) { return Err(invalid("The backup content folder redirects outside the snapshot.")); }
-    let entries = manifest["entries"].as_array().ok_or_else(|| invalid("The backup manifest has no entries."))?;
+    if !contents.starts_with(snapshot.canonicalize()?) {
+        return Err(invalid(
+            "The backup content folder redirects outside the snapshot.",
+        ));
+    }
+    let entries = manifest["entries"]
+        .as_array()
+        .ok_or_else(|| invalid("The backup manifest has no entries."))?;
     let mut items = Vec::new();
     for record in entries {
         session.check()?;
-        let name = relative(record["path"].as_str().ok_or_else(|| invalid("Missing Android path in the manifest."))?)?;
-        let stored = relative(record["stored_path"].as_str().ok_or_else(|| invalid("Missing Windows path in the manifest."))?)?;
-        if !stored.split('/').all(super::backup::windows_name_or_mapping) { return Err(invalid("Unsafe Windows path in the manifest.")); }
-        if !Path::new(stored).starts_with(selected) { continue; }
+        let name = relative(
+            record["path"]
+                .as_str()
+                .ok_or_else(|| invalid("Missing Android path in the manifest."))?,
+        )?;
+        let stored = relative(
+            record["stored_path"]
+                .as_str()
+                .ok_or_else(|| invalid("Missing Windows path in the manifest."))?,
+        )?;
+        if !stored
+            .split('/')
+            .all(super::backup::windows_name_or_mapping)
+        {
+            return Err(invalid("Unsafe Windows path in the manifest."));
+        }
+        if !Path::new(stored).starts_with(selected) {
+            continue;
+        }
         let path = contents.join(stored);
         let metadata = path.symlink_metadata()?;
-        if is_link(&metadata) || !path.canonicalize()?.starts_with(&contents) { return Err(invalid("A manifest entry redirects outside its backup.")); }
-        let bytes = record["bytes"].as_u64().ok_or_else(|| invalid("Missing entry size in the manifest."))?;
+        if is_link(&metadata) || !path.canonicalize()?.starts_with(&contents) {
+            return Err(invalid("A manifest entry redirects outside its backup."));
+        }
+        let bytes = record["bytes"]
+            .as_u64()
+            .ok_or_else(|| invalid("Missing entry size in the manifest."))?;
         let (directory, digest) = match (record["kind"].as_str(), record["sha256"].as_str()) {
             (Some("directory"), None) if metadata.is_dir() => (true, None),
-            (Some("file"), Some(hash)) if metadata.is_file() && metadata.len() == bytes && hash.len() == 64
-                && hash.bytes().all(|c| c.is_ascii_hexdigit()) => (false, Some(hash.to_ascii_lowercase())),
-            _ => return Err(invalid("A backed-up file or directory does not match its manifest entry.")),
+            (Some("file"), Some(hash))
+                if metadata.is_file()
+                    && metadata.len() == bytes
+                    && hash.len() == 64
+                    && hash.bytes().all(|c| c.is_ascii_hexdigit()) =>
+            {
+                (false, Some(hash.to_ascii_lowercase()))
+            }
+            _ => {
+                return Err(invalid(
+                    "A backed-up file or directory does not match its manifest entry.",
+                ));
+            }
         };
-        let mut stamp = Stamp::seconds(record["modified_seconds"].as_i64().ok_or_else(|| invalid("Missing timestamp in the manifest."))?);
-        stamp.nanos = record["modified_nanoseconds"].as_u64().filter(|nanos| *nanos < 1_000_000_000)
-            .ok_or_else(|| invalid("Invalid timestamp precision in the manifest."))? as u32;
-        items.push(Item { name: name.into(), path, size: bytes, directory, stamp, keep_directory_time: false, digest, skip: false });
+        let mut stamp = Stamp::seconds(
+            record["modified_seconds"]
+                .as_i64()
+                .ok_or_else(|| invalid("Missing timestamp in the manifest."))?,
+        );
+        stamp.nanos = record["modified_nanoseconds"]
+            .as_u64()
+            .filter(|nanos| *nanos < 1_000_000_000)
+            .ok_or_else(|| invalid("Invalid timestamp precision in the manifest."))?
+            as u32;
+        items.push(Item {
+            name: name.into(),
+            path,
+            size: bytes,
+            directory,
+            stamp,
+            keep_directory_time: false,
+            digest,
+            skip: false,
+        });
     }
-    if items.is_empty() { return Err(invalid("The completed manifest does not contain the selected files.")); }
+    if items.is_empty() {
+        return Err(invalid(
+            "The completed manifest does not contain the selected files.",
+        ));
+    }
     Ok(items)
 }
 
@@ -223,7 +391,12 @@ fn is_link(metadata: &Metadata) -> bool {
     metadata.is_symlink()
 }
 
-fn preflight(session: &mut Transfer<'_>, plan: &mut [Item], destination: &str, conflict: Conflict) -> io::Result<()> {
+fn preflight(
+    session: &mut Transfer<'_>,
+    plan: &mut [Item],
+    destination: &str,
+    conflict: Conflict,
+) -> io::Result<()> {
     let mut commands = String::new();
     let mut pending = Vec::new();
     let mut buffer = vec![0; BUFFER];
@@ -236,10 +409,17 @@ fn preflight(session: &mut Transfer<'_>, plan: &mut [Item], destination: &str, c
         } else {
             commands.push_str("if [ -e \"$p\" ]; then [ -f \"$p\" ] || { echo \"Destination is not a regular file: $p\" >&2; exit 1; }; ");
             match conflict {
-                Conflict::Stop => commands.push_str("echo \"File already exists: $p\" >&2; exit 1; "),
+                Conflict::Stop => {
+                    commands.push_str("echo \"File already exists: $p\" >&2; exit 1; ")
+                }
                 Conflict::Replace => (),
                 Conflict::Resume => {
-                    let (_, digest) = hash_copy(&mut File::open(&item.path)?, &mut io::sink(), &mut buffer, |_| session.check())?;
+                    let (_, digest) = hash_copy(
+                        &mut File::open(&item.path)?,
+                        &mut io::sink(),
+                        &mut buffer,
+                        |_| session.check(),
+                    )?;
                     commands.push_str(&format!("h=$(sha256sum < \"$p\") && [ \"${{h%% *}}\" = {digest} ] || {{ echo \"Existing file differs: $p\" >&2; exit 1; }}; printf '%s\\n' {index}; "));
                     store_digest(item, digest)?;
                 }
@@ -251,10 +431,16 @@ fn preflight(session: &mut Transfer<'_>, plan: &mut [Item], destination: &str, c
             commands.clear();
         }
     }
-    if !commands.is_empty() { pending.extend(read_indices(session, &commands)?); }
+    if !commands.is_empty() {
+        pending.extend(read_indices(session, &commands)?);
+    }
     for index in pending {
-        let item = plan.get_mut(index).ok_or_else(|| invalid("Invalid response during conflict checking."))?;
-        if item.directory || item.digest.is_none() { return Err(invalid("Invalid resume response.")); }
+        let item = plan
+            .get_mut(index)
+            .ok_or_else(|| invalid("Invalid response during conflict checking."))?;
+        if item.directory || item.digest.is_none() {
+            return Err(invalid("Invalid resume response."));
+        }
         item.skip = true;
     }
     Ok(())
@@ -262,57 +448,79 @@ fn preflight(session: &mut Transfer<'_>, plan: &mut [Item], destination: &str, c
 
 fn read_indices(session: &mut Transfer<'_>, script: &str) -> io::Result<Vec<usize>> {
     let reply = session.shell(script)?;
-    String::from_utf8_lossy(&reply).lines().map(|line| line.parse().map_err(io::Error::other)).collect()
+    String::from_utf8_lossy(&reply)
+        .lines()
+        .map(|line| line.parse().map_err(io::Error::other))
+        .collect()
 }
 
 fn stream(session: &mut Transfer<'_>, plan: &mut [Item], stage: &str) -> io::Result<()> {
     session.shell("head -c 1024 /dev/zero | tar -o --no-same-permissions -tf - >/dev/null")?;
-    let script = format!("umask 077; tar -o --no-same-permissions -xf - -C {}", quote(stage));
-    session.command(&["shell", "-T", &script], true, |session, input, output, activity, started| {
-        let input = input.expect("ADB TAR input pipe");
-        let mut tar = tar::Builder::new(io::BufWriter::with_capacity(BUFFER, input));
-        for item in plan.iter_mut().filter(|item| !item.skip) {
-            session.check()?;
-            note(activity, started);
-            let mut header = tar::Header::new_gnu();
-            header.set_size(item.size);
-            header.set_uid(0);
-            header.set_gid(0);
-            header.set_mode(if item.directory { 0o700 } else { 0o600 });
-            header.set_mtime(u64::try_from(item.stamp.seconds).unwrap_or_default());
-            if item.directory { header.set_entry_type(tar::EntryType::Directory); }
-            let raw_name = format!("./{}", item.name);
-            set_name(&mut tar, &mut header, &raw_name)?;
-            header.set_cksum();
-            if item.directory {
-                tar.append(&header, io::empty())?;
-            } else {
-                let mut file = File::open(&item.path)?.take(item.size);
-                let mut hasher = Sha256::new();
-                let mut read = 0;
-                let mut content = Reader { inner: &mut file, consume: |data: &[u8]| {
-                    session.check()?;
-                    note(activity, started);
-                    hasher.update(data);
-                    read += data.len() as u64;
-                    session.advance(data.len());
-                    Ok(())
-                }};
-                let mut buffered = io::BufReader::with_capacity(BUFFER, &mut content);
-                tar.append(&header, &mut buffered)?;
-                if read != item.size || file.into_inner().metadata()?.len() != item.size {
-                    return Err(io::Error::other(format!("Windows source changed: {}", item.path.display())));
+    let script = format!(
+        "umask 077; tar -o --no-same-permissions -xf - -C {}",
+        quote(stage)
+    );
+    session.command(
+        &["shell", "-T", &script],
+        true,
+        |session, input, output, activity, started| {
+            let input = input.expect("ADB TAR input pipe");
+            let mut tar = tar::Builder::new(io::BufWriter::with_capacity(BUFFER, input));
+            for item in plan.iter_mut().filter(|item| !item.skip) {
+                session.check()?;
+                note(activity, started);
+                let mut header = tar::Header::new_gnu();
+                header.set_size(item.size);
+                header.set_uid(0);
+                header.set_gid(0);
+                header.set_mode(if item.directory { 0o700 } else { 0o600 });
+                header.set_mtime(u64::try_from(item.stamp.seconds).unwrap_or_default());
+                if item.directory {
+                    header.set_entry_type(tar::EntryType::Directory);
                 }
-                store_digest(item, format!("{:x}", hasher.finalize()))?;
+                let raw_name = format!("./{}", item.name);
+                set_name(&mut tar, &mut header, &raw_name)?;
+                header.set_cksum();
+                if item.directory {
+                    tar.append(&header, io::empty())?;
+                } else {
+                    let mut file = File::open(&item.path)?.take(item.size);
+                    let mut hasher = Sha256::new();
+                    let mut read = 0;
+                    let mut content = Reader {
+                        inner: &mut file,
+                        consume: |data: &[u8]| {
+                            session.check()?;
+                            note(activity, started);
+                            hasher.update(data);
+                            read += data.len() as u64;
+                            session.advance(data.len());
+                            Ok(())
+                        },
+                    };
+                    let mut buffered = io::BufReader::with_capacity(BUFFER, &mut content);
+                    tar.append(&header, &mut buffered)?;
+                    if read != item.size || file.into_inner().metadata()?.len() != item.size {
+                        return Err(io::Error::other(format!(
+                            "Windows source changed: {}",
+                            item.path.display()
+                        )));
+                    }
+                    store_digest(item, format!("{:x}", hasher.finalize()))?;
+                }
             }
-        }
-        tar.into_inner()?.flush()?;
-        io::copy(output, &mut io::sink())?;
-        Ok(())
-    })
+            tar.into_inner()?.flush()?;
+            io::copy(output, &mut io::sink())?;
+            Ok(())
+        },
+    )
 }
 
-fn set_name(tar: &mut tar::Builder<impl Write>, header: &mut tar::Header, name: &str) -> io::Result<()> {
+fn set_name(
+    tar: &mut tar::Builder<impl Write>,
+    header: &mut tar::Header,
+    name: &str,
+) -> io::Result<()> {
     if name.len() < 100 {
         header.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());
     } else {
@@ -341,30 +549,56 @@ impl<R: Read, F: FnMut(&[u8]) -> io::Result<()>> Read for Reader<R, F> {
 }
 
 fn direct(session: &mut Transfer<'_>, item: &mut Item, stage: &str) -> io::Result<()> {
-    let (_, hash) = hash_copy(&mut File::open(&item.path)?, &mut io::sink(), &mut vec![0; BUFFER], |_| session.check())?;
+    let (_, hash) = hash_copy(
+        &mut File::open(&item.path)?,
+        &mut io::sink(),
+        &mut vec![0; BUFFER],
+        |_| session.check(),
+    )?;
     store_digest(item, hash)?;
-    let path = item.path.to_str().ok_or_else(|| invalid("The Windows source is not Unicode."))?;
+    let path = item
+        .path
+        .to_str()
+        .ok_or_else(|| invalid("The Windows source is not Unicode."))?;
     let target = format!("{stage}/{}", item.name);
-    session.command(&["push", "-Z", path, &target], false, |_, _, output, _, _| {
-        io::copy(output, &mut io::sink()).map(|_| ())
-    })?;
+    session.command(
+        &["push", "-Z", path, &target],
+        false,
+        |_, _, output, _, _| io::copy(output, &mut io::sink()).map(|_| ()),
+    )?;
     session.advance(usize::try_from(item.size).unwrap_or(usize::MAX));
     Ok(())
 }
 
 fn store_digest(item: &mut Item, hash: String) -> io::Result<()> {
-    if item.digest.as_ref().is_some_and(|expected| expected != &hash) {
-        return Err(io::Error::other(format!("Windows source changed or does not match the manifest: {}", item.path.display())));
+    if item
+        .digest
+        .as_ref()
+        .is_some_and(|expected| expected != &hash)
+    {
+        return Err(io::Error::other(format!(
+            "Windows source changed or does not match the manifest: {}",
+            item.path.display()
+        )));
     }
     item.digest = Some(hash);
     Ok(())
 }
 
-fn verify_and_publish(session: &mut Transfer<'_>, plan: &[Item], stage: &str, destination: &str, conflict: Conflict) -> io::Result<()> {
+fn verify_and_publish(
+    session: &mut Transfer<'_>,
+    plan: &[Item],
+    stage: &str,
+    destination: &str,
+    conflict: Conflict,
+) -> io::Result<()> {
     let mut commands = String::new();
     for item in plan.iter().filter(|item| !item.directory && !item.skip) {
         let source = quote(&format!("{stage}/{}", item.name));
-        let digest = item.digest.as_deref().ok_or_else(|| invalid("Source hash was not captured."))?;
+        let digest = item
+            .digest
+            .as_deref()
+            .ok_or_else(|| invalid("Source hash was not captured."))?;
         commands.push_str(&format!("p={source}; [ -f \"$p\" ] && [ ! -L \"$p\" ] && [ \"$(stat -c %s \"$p\")\" = {} ] && h=$(sha256sum < \"$p\") && [ \"${{h%% *}}\" = {digest} ] || {{ echo \"Staged verification failed: $p\" >&2; exit 1; }}; ", item.size));
         flush(session, &mut commands, false)?;
     }
@@ -372,7 +606,10 @@ fn verify_and_publish(session: &mut Transfer<'_>, plan: &[Item], stage: &str, de
     session.phase("Publishing verified files", None);
     for item in plan {
         let target = format!("{destination}/{}", item.name);
-        let parent = target.rsplit_once('/').expect("Android target has a parent").0;
+        let parent = target
+            .rsplit_once('/')
+            .expect("Android target has a parent")
+            .0;
         let source = quote(&format!("{stage}/{}", item.name));
         let target = quote(&target);
         let parent = quote(parent);
@@ -380,7 +617,11 @@ fn verify_and_publish(session: &mut Transfer<'_>, plan: &[Item], stage: &str, de
         if item.directory {
             commands.push_str("if [ ! -d \"$p\" ]; then mkdir -- \"$p\" || exit 1; fi; ");
         } else if !item.skip {
-            let flags = if conflict == Conflict::Replace { "-fT" } else { "-nT" };
+            let flags = if conflict == Conflict::Replace {
+                "-fT"
+            } else {
+                "-nT"
+            };
             commands.push_str(&format!("s={source}; mv {flags} -- \"$s\" \"$p\" && [ ! -e \"$s\" ] || {{ echo \"Could not publish $p\" >&2; exit 1; }}; "));
         }
         flush(session, &mut commands, false)?;
@@ -389,10 +630,20 @@ fn verify_and_publish(session: &mut Transfer<'_>, plan: &[Item], stage: &str, de
     for item in plan.iter().rev().filter(|item| !item.keep_directory_time) {
         let path = quote(&format!("{destination}/{}", item.name));
         let seconds = item.stamp.seconds;
-        let touch_seconds = if seconds < 0 && item.stamp.nanos > 0 { seconds + 1 } else { seconds };
+        let touch_seconds = if seconds < 0 && item.stamp.nanos > 0 {
+            seconds + 1
+        } else {
+            seconds
+        };
         let mut fractional = item.stamp.nanos;
-        if seconds < 0 && fractional > 0 { fractional = 1_000_000_000 - fractional; }
-        let sign = if seconds < 0 && touch_seconds == 0 { "-" } else { "" };
+        if seconds < 0 && fractional > 0 {
+            fractional = 1_000_000_000 - fractional;
+        }
+        let sign = if seconds < 0 && touch_seconds == 0 {
+            "-"
+        } else {
+            ""
+        };
         commands.push_str(&format!("p={path}; [ ! -L \"$p\" ] && [ -e \"$p\" ] && [ \"$(realpath \"$p\" && printf .)\" = \"$(printf '%s\\n.' \"$p\")\" ] && {{ touch -c -m -d '@{sign}{touch_seconds}.{fractional:09}' \"$p\" 2>/dev/null || touch -c -m -d '@{seconds}' \"$p\"; }} && [ \"$(stat -c %Y \"$p\")\" = {seconds} ] || {{ echo \"Could not restore or verify the timestamp: $p\" >&2; exit 1; }}; "));
         flush(session, &mut commands, false)?;
     }
