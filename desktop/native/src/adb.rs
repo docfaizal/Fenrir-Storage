@@ -83,7 +83,11 @@ pub fn parse_devices(line_list: &str) -> Vec<Device> {
                 "Emulator"
             } else if usb {
                 "USB"
-            } else if serial.parse::<SocketAddr>().is_ok() || serial.trim_end_matches('.').ends_with("._adb-tls-connect._tcp") {
+            } else if serial.parse::<SocketAddr>().is_ok()
+                || serial
+                    .trim_end_matches('.')
+                    .ends_with("._adb-tls-connect._tcp")
+            {
                 "Wireless / TCP"
             } else {
                 "Unknown"
@@ -230,9 +234,14 @@ impl Adb {
     }
 
     pub fn probe(&self, device: &Device, roots: &mut RootChecks) -> io::Result<Capabilities> {
-        let mut capabilities = probe(device, roots, |args, timeout| capture(self.command(args), timeout))?;
+        let mut capabilities = probe(device, roots, |args, timeout| {
+            capture(self.command(args), timeout)
+        })?;
         if capabilities.connection == "Unknown"
-            && let Ok(output) = capture(self.command(&["-s", &device.serial, "get-devpath"]), Duration::from_secs(2))
+            && let Ok(output) = capture(
+                self.command(&["-s", &device.serial, "get-devpath"]),
+                Duration::from_secs(2),
+            )
             && output.success
             && usb_devpath(String::from_utf8_lossy(&output.stdout).trim())
         {
@@ -244,7 +253,10 @@ impl Adb {
     pub fn entries(&self, serial: &str, path: &str, root: bool) -> io::Result<Vec<Entry<String>>> {
         let command = folder_command(path, root);
         // exec-out preserves the framing and filenames containing newlines.
-        let output = checked(capture(self.command(&["-s", serial, "exec-out", &command]), REQUEST_TIMEOUT)?)?;
+        let output = checked(capture(
+            self.command(&["-s", serial, "exec-out", &command]),
+            REQUEST_TIMEOUT,
+        )?)?;
         parse_entries(&output, path)
     }
 
@@ -494,7 +506,9 @@ pub fn friendly_model<'a>(model: &'a str, market: Option<&'a str>) -> &'a str {
     // Regional POCO X7 Pro model IDs. The rodin codename is shared with another model.
     match model.trim() {
         "2412DPC0AI" | "2412DPC0AG" => "POCO X7 Pro",
-        _ => market.filter(|name| !name.eq_ignore_ascii_case("unknown")).unwrap_or(model),
+        _ => market
+            .filter(|name| !name.eq_ignore_ascii_case("unknown"))
+            .unwrap_or(model),
     }
 }
 
@@ -518,42 +532,84 @@ fn parse_entries(bytes: &[u8], parent: &str) -> io::Result<Vec<Entry<String>>> {
     })?;
     let mut entries = Vec::new();
     if let Some(mut records) = records.strip_prefix(b"M") {
-        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "ADB returned invalid directory metadata.");
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ADB returned invalid directory metadata.",
+            )
+        };
         while !records.is_empty() {
-            let header = records.windows(3).position(|part| part == b" ./").ok_or_else(invalid)?;
-            let mut fields = std::str::from_utf8(&records[..header]).map_err(|_| invalid())?.split_whitespace();
-            let mode = fields.next().and_then(|mode| u32::from_str_radix(mode, 16).ok()).ok_or_else(invalid)?;
-            let bytes = fields.next().and_then(|bytes| bytes.parse::<u64>().ok()).ok_or_else(invalid)?;
-            let modified = fields.next().and_then(|date| date.parse::<i64>().ok()).ok_or_else(invalid)?;
+            let header = records
+                .windows(3)
+                .position(|part| part == b" ./")
+                .ok_or_else(invalid)?;
+            let mut fields = std::str::from_utf8(&records[..header])
+                .map_err(|_| invalid())?
+                .split_whitespace();
+            let mode = fields
+                .next()
+                .and_then(|mode| u32::from_str_radix(mode, 16).ok())
+                .ok_or_else(invalid)?;
+            let bytes = fields
+                .next()
+                .and_then(|bytes| bytes.parse::<u64>().ok())
+                .ok_or_else(invalid)?;
+            let modified = fields
+                .next()
+                .and_then(|date| date.parse::<i64>().ok())
+                .ok_or_else(invalid)?;
             records = &records[header + 3..];
-            let end = records.iter().position(|byte| *byte == b'/').ok_or_else(invalid)?;
+            let end = records
+                .iter()
+                .position(|byte| *byte == b'/')
+                .ok_or_else(invalid)?;
             let name = std::str::from_utf8(&records[..end]).map_err(|_| invalid())?;
-            if name.is_empty() || name == "." || name == ".." || records.get(end + 1) != Some(&b'\n') {
+            if name.is_empty()
+                || name == "."
+                || name == ".."
+                || records.get(end + 1) != Some(&b'\n')
+            {
                 return Err(invalid());
             }
             records = &records[end + 2..];
             let expandable = mode & 0xf000 == 0x4000;
             if expandable || mode & 0xf000 == 0x8000 {
                 entries.push(Entry {
-                    path: format!("{parent}/{name}"), label: name.into(), bytes: (!expandable).then_some(bytes),
-                    expandable, modified: Some(modified), hidden: name.starts_with('.'),
+                    path: format!("{parent}/{name}"),
+                    label: name.into(),
+                    bytes: (!expandable).then_some(bytes),
+                    expandable,
+                    modified: Some(modified),
+                    hidden: name.starts_with('.'),
                 });
             }
             if entries.len() > 5_000 {
-                return Err(io::Error::other("This directory exceeds the 5,000-entry browsing limit."));
+                return Err(io::Error::other(
+                    "This directory exceeds the 5,000-entry browsing limit.",
+                ));
             }
         }
     } else if let Some(records) = records.strip_prefix(b"D") {
-        entries = parse_folders(records)?.into_iter().map(|name| {
-            let hidden = name.starts_with('.');
-            let mut entry = Entry::folder(format!("{parent}/{name}"), name);
-            entry.hidden = hidden;
-            entry
-        }).collect();
+        entries = parse_folders(records)?
+            .into_iter()
+            .map(|name| {
+                let hidden = name.starts_with('.');
+                let mut entry = Entry::folder(format!("{parent}/{name}"), name);
+                entry.hidden = hidden;
+                entry
+            })
+            .collect();
     } else {
-        return Err(io::Error::other("ADB returned an unrecognized directory listing."));
+        return Err(io::Error::other(
+            "ADB returned an unrecognized directory listing.",
+        ));
     }
-    entries.sort_unstable_by(|left, right| right.expandable.cmp(&left.expandable).then_with(|| left.label.cmp(&right.label)));
+    entries.sort_unstable_by(|left, right| {
+        right
+            .expandable
+            .cmp(&left.expandable)
+            .then_with(|| left.label.cmp(&right.label))
+    });
     entries.dedup_by(|left, right| left.path == right.path);
     Ok(entries)
 }
@@ -704,24 +760,37 @@ mod tests {
 
     #[test]
     fn authoritative_end_marker_rejects_partial_exec_out() {
-        let entries = parse_entries(b"M41ed 4096 1767225600 ./line\nbreak/\n81a4 18 1767225600 ./.file/\nFENRIR-END\0", "/storage").unwrap();
+        let entries = parse_entries(
+            b"M41ed 4096 1767225600 ./line\nbreak/\n81a4 18 1767225600 ./.file/\nFENRIR-END\0",
+            "/storage",
+        )
+        .unwrap();
         assert_eq!(entries[0].label, "line\nbreak");
         assert!(entries[0].expandable);
         assert_eq!(entries[1].bytes, Some(18));
         assert!(entries[1].hidden);
         assert_eq!(entries[1].modified, Some(1_767_225_600));
         assert!(parse_entries(b"M81a4 2 0 ./partial/\n", "/storage").is_err());
-        assert_eq!(parse_entries(b"D./folder\0FENRIR-END\0", "/storage").unwrap()[0].path, "/storage/folder");
+        assert_eq!(
+            parse_entries(b"D./folder\0FENRIR-END\0", "/storage").unwrap()[0].path,
+            "/storage/folder"
+        );
     }
 
     #[test]
     fn only_known_models_and_transport_markers_are_resolved() {
         assert_eq!(friendly_model("2412DPC0AI", None), "POCO X7 Pro");
         assert_eq!(friendly_model("rodin", None), "rodin");
-        assert_eq!(friendly_model("raw-id", Some("Marketing name")), "Marketing name");
+        assert_eq!(
+            friendly_model("raw-id", Some("Marketing name")),
+            "Marketing name"
+        );
         assert!(usb_devpath("usb:3-1"));
         assert!(!usb_devpath("unknown"));
-        assert_eq!(parse_devices("text:maybe device transport_id:1")[0].connection, "Unknown");
+        assert_eq!(
+            parse_devices("text:maybe device transport_id:1")[0].connection,
+            "Unknown"
+        );
     }
 
     #[test]

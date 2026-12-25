@@ -23,7 +23,14 @@ pub struct Entry<K> {
 
 impl<K> Entry<K> {
     pub fn folder(path: K, label: String) -> Self {
-        Self { path, label, bytes: None, modified: None, expandable: true, hidden: false }
+        Self {
+            path,
+            label,
+            bytes: None,
+            modified: None,
+            expandable: true,
+            hidden: false,
+        }
     }
 }
 
@@ -39,12 +46,24 @@ pub struct Node<K> {
 
 impl<K> Node<K> {
     fn new(entry: Entry<K>, parent: Option<usize>) -> Self {
-        Self { entry, parent, children: None, open: false, loading: false, error: None, listing_ms: None }
+        Self {
+            entry,
+            parent,
+            children: None,
+            open: false,
+            loading: false,
+            error: None,
+            listing_ms: None,
+        }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Check { Off, Mixed, On }
+pub enum Check {
+    Off,
+    Mixed,
+    On,
+}
 
 pub struct Tree<K> {
     pub nodes: Vec<Node<K>>,
@@ -55,6 +74,7 @@ pub struct Tree<K> {
     pub measurement_pending: bool,
     pub total: Option<u64>,
     pub roots: Vec<usize>,
+    pub coverage_incomplete: bool,
     pub scroll_to_cursor: bool,
     checks: BTreeMap<usize, bool>,
     mixed: BTreeSet<usize>,
@@ -65,9 +85,20 @@ pub struct Tree<K> {
 impl<K> Default for Tree<K> {
     fn default() -> Self {
         Self {
-            nodes: Vec::new(), visible: Vec::new(), current: 0, cursor: None, revision: 0,
-            measurement_pending: false, total: Some(0), roots: Vec::new(), scroll_to_cursor: false,
-            checks: BTreeMap::new(), mixed: BTreeSet::new(), back: Vec::new(), hidden: false,
+            nodes: Vec::new(),
+            visible: Vec::new(),
+            current: 0,
+            cursor: None,
+            revision: 0,
+            measurement_pending: false,
+            total: Some(0),
+            roots: Vec::new(),
+            coverage_incomplete: false,
+            scroll_to_cursor: false,
+            checks: BTreeMap::new(),
+            mixed: BTreeSet::new(),
+            back: Vec::new(),
+            hidden: false,
         }
     }
 }
@@ -85,7 +116,11 @@ impl<K: Clone + Eq + std::hash::Hash> Tree<K> {
     }
 
     pub fn ensure_child(&mut self, parent: usize, entry: Entry<K>) -> usize {
-        if let Some(index) = self.nodes.iter().position(|node| node.parent == Some(parent) && node.entry.path == entry.path) {
+        if let Some(index) = self
+            .nodes
+            .iter()
+            .position(|node| node.parent == Some(parent) && node.entry.path == entry.path)
+        {
             return index;
         }
         let index = self.nodes.len();
@@ -103,14 +138,19 @@ impl<K: Clone + Eq + std::hash::Hash> Tree<K> {
         result: Result<Vec<Entry<K>>, String>,
         listing_ms: u64,
     ) {
-        let Some(node) = self.nodes.get_mut(parent) else { return };
+        let Some(node) = self.nodes.get_mut(parent) else {
+            return;
+        };
         node.loading = false;
         node.listing_ms = Some(listing_ms);
-        if node.children.is_some() { return; }
+        if node.children.is_some() {
+            return;
+        }
         let entries = match result {
             Ok(entries) if self.nodes.len() + entries.len() <= MAX_OPEN_NODES => entries,
             Ok(_) => {
-                self.nodes[parent].error = Some("Session cache is full. Refresh to continue browsing.".into());
+                self.nodes[parent].error =
+                    Some("Session cache is full. Refresh to continue browsing.".into());
                 return;
             }
             Err(error) => {
@@ -118,9 +158,13 @@ impl<K: Clone + Eq + std::hash::Hash> Tree<K> {
                 return;
             }
         };
-        let known: HashMap<_, _> = self.nodes.iter().enumerate()
+        let known: HashMap<_, _> = self
+            .nodes
+            .iter()
+            .enumerate()
             .filter(|(_, node)| node.parent == Some(parent))
-            .map(|(index, node)| (node.entry.path.clone(), index)).collect();
+            .map(|(index, node)| (node.entry.path.clone(), index))
+            .collect();
         let mut children = Vec::with_capacity(entries.len());
         for entry in entries {
             if let Some(&index) = known.get(&entry.path) {
@@ -134,12 +178,13 @@ impl<K: Clone + Eq + std::hash::Hash> Tree<K> {
         self.nodes[parent].children = Some(children);
         self.nodes[parent].error = None;
         self.rebuild_rows();
+        if self.coverage_incomplete { self.selection_changed(); }
     }
 
     pub fn needs_listing(&self, index: usize) -> bool {
-        self.nodes.get(index).is_some_and(|node| {
-            node.entry.expandable && node.children.is_none() && !node.loading
-        })
+        self.nodes
+            .get(index)
+            .is_some_and(|node| node.entry.expandable && node.children.is_none() && !node.loading)
     }
 
     pub fn expand(&mut self, index: usize) -> bool {
@@ -152,7 +197,9 @@ impl<K: Clone + Eq + std::hash::Hash> Tree<K> {
     pub fn navigate(&mut self, index: usize) {
         if self.current != index {
             self.back.push(self.current);
-            if self.back.len() > 128 { self.back.remove(0); }
+            if self.back.len() > 128 {
+                self.back.remove(0);
+            }
             self.go_to(index);
         }
     }
@@ -171,8 +218,12 @@ impl<K: Clone + Eq + std::hash::Hash> Tree<K> {
         false
     }
 
-    pub fn can_back(&self) -> bool { !self.back.is_empty() }
-    pub fn has_selection(&self) -> bool { !self.checks.is_empty() }
+    pub fn can_back(&self) -> bool {
+        !self.back.is_empty()
+    }
+    pub fn has_selection(&self) -> bool {
+        !self.checks.is_empty()
+    }
 
     pub fn set_hidden(&mut self, hidden: bool) {
         self.hidden = hidden;
@@ -182,31 +233,48 @@ impl<K: Clone + Eq + std::hash::Hash> Tree<K> {
     fn rebuild_rows(&mut self) {
         self.visible.clear();
         let mut pending = Vec::new();
-        if let Some(children) = self.nodes.get(self.current).and_then(|node| node.children.as_ref()) {
+        if let Some(children) = self
+            .nodes
+            .get(self.current)
+            .and_then(|node| node.children.as_ref())
+        {
             pending.extend(children.iter().rev().map(|&index| (index, 0)));
         }
         while let Some((index, depth)) = pending.pop() {
             let node = &self.nodes[index];
-            if node.entry.hidden && !self.hidden { continue; }
+            if node.entry.hidden && !self.hidden {
+                continue;
+            }
             self.visible.push((index, depth));
-            if node.open && let Some(children) = &node.children {
+            if node.open
+                && let Some(children) = &node.children
+            {
                 pending.extend(children.iter().rev().map(|&child| (child, depth + 1)));
             }
         }
-        if self.cursor.is_some_and(|cursor| self.visible.iter().all(|&(row, _)| row != cursor)) {
+        if self
+            .cursor
+            .is_some_and(|cursor| self.visible.iter().all(|&(row, _)| row != cursor))
+        {
             self.cursor = None;
         }
     }
 
     pub fn check(&self, index: usize) -> Check {
-        if self.mixed.contains(&index) { Check::Mixed }
-        else if self.effective(Some(index)) { Check::On }
-        else { Check::Off }
+        if self.mixed.contains(&index) {
+            Check::Mixed
+        } else if self.effective(Some(index)) {
+            Check::On
+        } else {
+            Check::Off
+        }
     }
 
     fn effective(&self, mut index: Option<usize>) -> bool {
         while let Some(node) = index {
-            if let Some(&value) = self.checks.get(&node) { return value; }
+            if let Some(&value) = self.checks.get(&node) {
+                return value;
+            }
             index = self.nodes[node].parent;
         }
         false
@@ -214,16 +282,24 @@ impl<K: Clone + Eq + std::hash::Hash> Tree<K> {
 
     fn below(&self, mut index: usize, ancestor: usize) -> bool {
         while let Some(parent) = self.nodes[index].parent {
-            if parent == ancestor { return true; }
+            if parent == ancestor {
+                return true;
+            }
             index = parent;
         }
         false
     }
 
     fn set_check(&mut self, index: usize, checked: bool) {
-        let descendants: Vec<_> = self.checks.keys().copied()
-            .filter(|&node| node == index || self.below(node, index)).collect();
-        for node in descendants { self.checks.remove(&node); }
+        let descendants: Vec<_> = self
+            .checks
+            .keys()
+            .copied()
+            .filter(|&node| node == index || self.below(node, index))
+            .collect();
+        for node in descendants {
+            self.checks.remove(&node);
+        }
         if self.effective(self.nodes[index].parent) != checked {
             self.checks.insert(index, checked);
         }
@@ -236,8 +312,11 @@ impl<K: Clone + Eq + std::hash::Hash> Tree<K> {
 
     pub fn select_all(&mut self) {
         // Select direct children of the current directory, preserving hidden-file filtering.
-        let entries: BTreeSet<_> = self.visible.iter()
-            .filter_map(|&(index, depth)| (depth == 0).then_some(index)).collect();
+        let entries: BTreeSet<_> = self
+            .visible
+            .iter()
+            .filter_map(|&(index, depth)| (depth == 0).then_some(index))
+            .collect();
         let mut overrides = std::mem::take(&mut self.checks);
         overrides.retain(|&index, _| {
             let mut node = Some(index);
@@ -251,7 +330,8 @@ impl<K: Clone + Eq + std::hash::Hash> Tree<K> {
         });
         self.checks = overrides;
         if !self.effective(Some(self.current)) {
-            self.checks.extend(entries.into_iter().map(|index| (index, true)));
+            self.checks
+                .extend(entries.into_iter().map(|index| (index, true)));
         }
         self.selection_changed();
     }
@@ -272,11 +352,18 @@ impl<K: Clone + Eq + std::hash::Hash> Tree<K> {
         }
         let mut pending: Vec<_> = (0..self.nodes.len().min(1)).collect();
         let mut roots = Vec::new();
+        self.coverage_incomplete = false;
         while let Some(node) = pending.pop() {
             match self.check(node) {
                 Check::Mixed => {
                     if let Some(children) = &self.nodes[node].children {
                         pending.extend(children.iter().rev().copied());
+                    } else {
+                        // A folder chosen by the native picker can establish ancestry before
+                        // the intermediate directories have been listed.
+                        self.coverage_incomplete |= self.effective(Some(node));
+                        pending.extend(self.nodes.iter().enumerate()
+                            .filter_map(|(index, child)| (child.parent == Some(node)).then_some(index)));
                     }
                 }
                 Check::On => roots.push(node),
@@ -306,18 +393,29 @@ pub fn local_entries(path: &Path) -> io::Result<Vec<Entry<PathBuf>>> {
         #[cfg(windows)]
         let hidden = hidden || metadata.file_attributes() & 0x2 != 0;
         entries.push(Entry {
-            path, label, hidden,
+            path,
+            label,
+            hidden,
             expandable: metadata.is_dir(),
             bytes: metadata.is_file().then_some(metadata.len()),
-            modified: metadata.modified().ok()
+            modified: metadata
+                .modified()
+                .ok()
                 .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
                 .and_then(|time| i64::try_from(time.as_secs()).ok()),
         });
         if entries.len() > MAX_CHILDREN {
-            return Err(io::Error::other("This directory exceeds the 5,000-entry browsing limit."));
+            return Err(io::Error::other(
+                "This directory exceeds the 5,000-entry browsing limit.",
+            ));
         }
     }
-    entries.sort_unstable_by(|left, right| right.expandable.cmp(&left.expandable).then_with(|| left.label.cmp(&right.label)));
+    entries.sort_unstable_by(|left, right| {
+        right
+            .expandable
+            .cmp(&left.expandable)
+            .then_with(|| left.label.cmp(&right.label))
+    });
     Ok(entries)
 }
 
@@ -325,7 +423,12 @@ pub fn local_entries(path: &Path) -> io::Result<Vec<Entry<PathBuf>>> {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetLogicalDrives() -> u32;
-    fn GetDiskFreeSpaceExW(path: *const u16, available: *mut u64, total: *mut u64, free: *mut u64) -> i32;
+    fn GetDiskFreeSpaceExW(
+        path: *const u16,
+        available: *mut u64,
+        total: *mut u64,
+        free: *mut u64,
+    ) -> i32;
 }
 
 pub fn windows_drives() -> Vec<Entry<PathBuf>> {
@@ -333,13 +436,18 @@ pub fn windows_drives() -> Vec<Entry<PathBuf>> {
     {
         // This API returns a bitmask and takes no pointers.
         let mask = unsafe { GetLogicalDrives() };
-        (0..26).filter(|bit| mask & (1 << bit) != 0).map(|bit| {
-            let name = format!("{}:\\", char::from(b'A' + bit));
-            Entry::folder(PathBuf::from(&name), name)
-        }).collect()
+        (0..26)
+            .filter(|bit| mask & (1 << bit) != 0)
+            .map(|bit| {
+                let name = format!("{}:\\", char::from(b'A' + bit));
+                Entry::folder(PathBuf::from(&name), name)
+            })
+            .collect()
     }
     #[cfg(not(windows))]
-    { vec![Entry::folder(PathBuf::from("/"), "/".into())] }
+    {
+        vec![Entry::folder(PathBuf::from("/"), "/".into())]
+    }
 }
 
 pub fn disk_space(path: &Path) -> Option<u64> {
@@ -350,12 +458,20 @@ pub fn disk_space(path: &Path) -> Option<u64> {
         let mut available = 0;
         // The terminated path and output pointer are valid for the duration of the call.
         let success = unsafe {
-            GetDiskFreeSpaceExW(wide.as_ptr(), &mut available, std::ptr::null_mut(), std::ptr::null_mut())
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut available,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
         };
         (success != 0).then_some(available)
     }
     #[cfg(not(windows))]
-    { let _ = path; None }
+    {
+        let _ = path;
+        None
+    }
 }
 fn is_link(metadata: &Metadata) -> bool {
     #[cfg(windows)]
@@ -508,8 +624,8 @@ pub fn legacy_catalog(root: &Path) -> io::Result<(Vec<Entry<PathBuf>>, Vec<Recor
                     label: selected.clone(),
                     bytes: Some(payload_size),
                     expandable: false,
-            modified: None,
-            hidden: false,
+                    modified: None,
+                    hidden: false,
                 });
                 records.push(Record {
                     name: selected,
@@ -658,7 +774,9 @@ mod tests {
         tree.set_hidden(true);
         let cached = started.elapsed();
         assert_eq!(tree.visible.len(), 250);
-        println!("250-entry Windows fixture: list plus projection {uncached:?}; cached projection {cached:?}");
+        println!(
+            "250-entry Windows fixture: list plus projection {uncached:?}; cached projection {cached:?}"
+        );
     }
 
     #[test]

@@ -1,4 +1,3 @@
-
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,25 +10,44 @@ use crate::adb::{Adb, Capabilities, Device, RootChecks};
 use crate::browser::{self, Entry, Record};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Pane { Android, Windows }
+pub enum Pane {
+    Android,
+    Windows,
+}
 
 pub enum RemoteRequest {
     Refresh(u64),
     Roster(Vec<Device>),
     Probe(u64, Device),
     Browse {
-        epoch: u64, index: usize, serial: String, path: String, root: bool,
+        epoch: u64,
+        index: usize,
+        serial: String,
+        path: String,
+        root: bool,
     },
     Measure {
-        epoch: u64, revision: u64, serial: String, paths: Vec<(String, Option<u64>)>, root: bool,
+        epoch: u64,
+        revision: u64,
+        serial: String,
+        paths: Vec<(String, Option<u64>)>,
+        root: bool,
     },
 }
 
 pub enum LocalRequest {
     Drives(u64),
-    Browse { epoch: u64, index: usize, path: PathBuf },
+    Browse {
+        epoch: u64,
+        index: usize,
+        path: PathBuf,
+    },
     History(PathBuf),
-    Measure { epoch: u64, revision: u64, paths: Vec<(PathBuf, Option<u64>)> },
+    Measure {
+        epoch: u64,
+        revision: u64,
+        paths: Vec<(PathBuf, Option<u64>)>,
+    },
 }
 
 pub struct Listing<K> {
@@ -93,16 +111,41 @@ pub fn run_remote(
                 continue;
             }
             RemoteRequest::Probe(ticket, device) => Event::Probed(
-                ticket, with_adb(adb.as_ref(), |adb| adb.probe(&device, &mut roots)),
+                ticket,
+                with_adb(adb.as_ref(), |adb| adb.probe(&device, &mut roots)),
             ),
-            RemoteRequest::Browse { epoch, index, serial, path, root } => {
-                if current.load(Ordering::Relaxed) != epoch { continue; }
+            RemoteRequest::Browse {
+                epoch,
+                index,
+                serial,
+                path,
+                root,
+            } => {
+                if current.load(Ordering::Relaxed) != epoch {
+                    continue;
+                }
                 let started = Instant::now();
                 let entries = with_adb(adb.as_ref(), |adb| adb.entries(&serial, &path, root));
-                Event::Remote(epoch, index, Listing { entries, elapsed: started.elapsed(), available: None })
+                Event::Remote(
+                    epoch,
+                    index,
+                    Listing {
+                        entries,
+                        elapsed: started.elapsed(),
+                        available: None,
+                    },
+                )
             }
-            RemoteRequest::Measure { epoch, revision, serial, paths, root } => {
-                if current.load(Ordering::Relaxed) != epoch { continue; }
+            RemoteRequest::Measure {
+                epoch,
+                revision,
+                serial,
+                paths,
+                root,
+            } => {
+                if current.load(Ordering::Relaxed) != epoch {
+                    continue;
+                }
                 let result = with_adb(adb.as_ref(), |adb| {
                     let deadline = Instant::now() + Duration::from_secs(20);
                     paths.into_iter().try_fold(0_u64, |total, (path, known)| {
@@ -112,7 +155,8 @@ pub fn run_remote(
                         let remaining = deadline.saturating_duration_since(Instant::now());
                         if remaining.is_zero() {
                             return Err(std::io::Error::new(
-                                std::io::ErrorKind::TimedOut, "Measurement timed out. Select fewer folders.",
+                                std::io::ErrorKind::TimedOut,
+                                "Measurement timed out. Select fewer folders.",
                             ));
                         }
                         let bytes = match known {
@@ -139,19 +183,39 @@ pub fn run_local(
         let event = match request {
             LocalRequest::Drives(epoch) => Event::Drives(epoch, browser::windows_drives()),
             LocalRequest::Browse { epoch, index, path } => {
-                if current.load(Ordering::Relaxed) != epoch { continue; }
+                if current.load(Ordering::Relaxed) != epoch {
+                    continue;
+                }
                 let started = Instant::now();
                 let entries = message(browser::local_entries(&path));
                 let elapsed = started.elapsed();
-                let available = if entries.is_ok() { browser::disk_space(&path) } else { None };
-                Event::Local(epoch, index, Listing { entries, elapsed, available })
+                let available = if entries.is_ok() {
+                    browser::disk_space(&path)
+                } else {
+                    None
+                };
+                Event::Local(
+                    epoch,
+                    index,
+                    Listing {
+                        entries,
+                        elapsed,
+                        available,
+                    },
+                )
             }
             LocalRequest::History(path) => {
                 let result = message(browser::legacy_catalog(&path)).map(|(_, history)| history);
                 Event::History(path, result)
             }
-            LocalRequest::Measure { epoch, revision, paths } => {
-                if current.load(Ordering::Relaxed) != epoch { continue; }
+            LocalRequest::Measure {
+                epoch,
+                revision,
+                paths,
+            } => {
+                if current.load(Ordering::Relaxed) != epoch {
+                    continue;
+                }
                 let deadline = Instant::now() + Duration::from_secs(15);
                 let result = paths.into_iter().try_fold(0_u64, |total, (path, known)| {
                     let bytes = match known {
@@ -171,10 +235,15 @@ fn message<T>(result: std::io::Result<T>) -> Result<T, String> {
     result.map_err(|error| error.to_string())
 }
 
-fn with_adb<T>(adb: Option<&Adb>, job: impl FnOnce(&Adb) -> std::io::Result<T>) -> Result<T, String> {
+fn with_adb<T>(
+    adb: Option<&Adb>,
+    job: impl FnOnce(&Adb) -> std::io::Result<T>,
+) -> Result<T, String> {
     message(job(adb.ok_or_else(|| String::from("ADB is unavailable."))?))
 }
 
 fn add(total: u64, size: u64) -> std::io::Result<u64> {
-    total.checked_add(size).ok_or_else(|| std::io::Error::other("Selected size overflow."))
+    total
+        .checked_add(size)
+        .ok_or_else(|| std::io::Error::other("Selected size overflow."))
 }

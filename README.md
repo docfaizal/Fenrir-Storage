@@ -4,11 +4,13 @@ Fenrir Desktop is a native Windows application for browsing connected Android st
 
 ## Try the Windows browser
 
-1. With testing authorized, extract the `Fenrir-Desktop-Windows-x64` artifact for the intended commit. Use the official [ADB Platform Tools](https://developer.android.com/tools/releases/platform-tools) already on PATH, set `FENRIR_ADB` to the full path to `adb.exe`, or place the official `platform-tools` folder beside `Fenrir.exe`. Keep ADB's companion DLLs alongside `adb.exe`.
-2. Start `Fenrir.exe`. Connect an Android device over USB or use an existing authorized Wireless debugging connection. Select the device under **Backup** and accept the Android debugging prompt if it appears. Watch for the optional root manager prompt. A denied or timed-out root check is retried only after restarting Fenrir.
-3. Expand a small synthetic folder under **Shared storage**, check several folders, and click **Measure selection**. Android estimates use allocated space. **Root storage** appears enabled only when the selected device passes the `uid=0` and private directory access checks.
-4. Unplug and reconnect to check device status and revalidation. Use **Refresh devices** if live notifications are unavailable. With two devices, switch the selector and confirm that the folder tree and Android version update.
-5. In **Restore**, pick an existing local backup directory, expand its tree, and select an Android destination. Use **History** to inspect recognized legacy archives, interruption markers, invalid records and the session log. Legacy archive records can be selected as units. Both transfer buttons are disabled during this browsing milestone.
+1. With testing authorized, extract the `Fenrir-Desktop-Windows-x64` artifact for the intended commit. Use the official [ADB Platform Tools](https://developer.android.com/tools/releases/platform-tools) on PATH, set `FENRIR_ADB` to the full path to `adb.exe`, or place the official `platform-tools` folder beside `Fenrir.exe`.
+2. Start `Fenrir.exe` without a phone attached. Use **This PC**, the breadcrumb, or **Choose folder** in the Windows pane. Drag the center divider and scroll both panes independently. Double-click a directory name to enter it and use **Back** or **Up** to return.
+3. Connect an authorized test device. Accept the USB debugging prompt if needed and check the toolbar’s device name, Android version, transport and root status. **Device details** shows the raw model and serial, readable storage paths and TAR support. Root is optional. A denied or timed-out root prompt is not repeated in the same session.
+4. In a small synthetic directory, expand using a chevron, check a parent, then uncheck a child and confirm the parent shows a dash. Click **Size** to measure the selection. Exercise **All** and **Clear**, and check that Windows selection stays independent. **Settings** controls hidden items for each pane and interface scaling.
+5. Unplug and reconnect to check that the Android pane updates while the Windows pane stays usable. Reopen the same folder to check session caching. Select **History** for per-listing timings and any legacy records in the current Windows directory. Both transfer arrows remain disabled during the browsing milestone.
+
+In a file list, use the arrow keys to move or expand, Enter to open, Space to check, Backspace to go back, and Ctrl+A or Ctrl+Shift+A to select or clear the current list.
 
 The Python workspace, transfer implementation and tests are preserved on the [legacy branch](https://github.com/docfaizal/Fenrir-Storage/tree/legacy/python-desktop). See [AGENTS.md](AGENTS.md) for the cloud build and exact-commit artifact retrieval workflow and [STATUS.md](STATUS.md) for results.
 
