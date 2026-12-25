@@ -493,8 +493,7 @@ fn resize_divider(ui: &mut Ui, rect: Rect, split: &mut f32) -> Response {
     if (drag.dragged() || drag.drag_stopped())
         && let Some(pointer) = ui.input(|input| input.pointer.latest_pos())
     {
-        *split = ((pointer.x - rect.left() - 5.0) / (rect.width() - 10.0).max(1.0))
-            .clamp(0.0, 1.0);
+        *split = ((pointer.x - rect.left() - 5.0) / (rect.width() - 10.0).max(1.0)).clamp(0.0, 1.0);
     }
     drag
 }
