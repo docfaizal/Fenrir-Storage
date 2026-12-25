@@ -25,6 +25,8 @@ The Python workspace, transfer implementation and tests are preserved on the [le
 
 ## Fenrir Doctor
 
+The [Fenrir Doctor 0.3.0 prerelease](https://github.com/docfaizal/Fenrir-Storage/releases/tag/fenrir-doctor-v0.3.0) provides the optimized, signed APK for Android 15 and newer, with a SHA-256 checksum.
+
 - Grant shared-storage access, enter the isolated restore folder, and run **Post-Restore Diagnostics**. Review missing and dated MediaStore rows, stale references, inaccessible paths and cleanup candidates. Select individual media files to rescan. The result reports both scanner callbacks and visible index rows.
 - Use **Photo Picker** to test a system-picked item and open Android’s cloud-provider settings. The app can preview and undo a `.nomedia` rename. After a change, audit again before selecting files for rescan.
 - **Metadata and Dates** displays embedded capture dates, file timestamps and available MediaStore dates. Import the completed Fenrir manifest, enter the restore destination and verify the files. The timestamp repair preview only includes files with matching bytes and applies changes after confirmation.

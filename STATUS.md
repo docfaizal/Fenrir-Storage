@@ -1,5 +1,11 @@
 # Fenrir Storage status
 
+## Fenrir Doctor signed prerelease
+
+- [Fenrir Doctor 0.3.0](https://github.com/docfaizal/Fenrir-Storage/releases/tag/fenrir-doctor-v0.3.0) contains the optimized, release-signed APK for Android 15 and newer. The tag points to source commit `a1960701b8bfa56c4131905a77fa2f05e8b95a05`. The [signing run](https://github.com/docfaizal/Fenrir-Storage/actions/runs/51793259156) aligned, signed and verified the exact unsigned APK from the [validated release build](https://github.com/docfaizal/Fenrir-Storage/actions/runs/51791227822).
+- The signed APK is 2,124,649 bytes. Its SHA-256 `0232c82c57a1675d863d17c5bb9fc62b6e1d9684f64b2222cef7344414a54d07` matches the hosted checksum and the published GitHub asset digest. The downloaded copy is under `Artifacts/Android/Fenrir-Storage/a1960701b8bfa56c4131905a77fa2f05e8b95a05/51793259156-1`.
+- Keep the `android-release-signing` environment and its existing key for future updates. The public signing certificate SHA-256 is `99ce390528f786d49efe6154e04d451f9b7e25d956fc5b668cb5ec1f2fa2d222`. Physical-device validation remains pending. Android uses the signer to determine whether an existing installation can be upgraded, so a debug-signed installation requires a separate installation step.
+
 ## Transfer engine and Fenrir Doctor
 
 - The native Windows transfer controls support uncompressed TAR and single-file Direct ADB. Backups publish verified snapshots and retain interrupted work with an `.incomplete` suffix. A retry can reuse locally verified checkpoint bytes and checks the Android source before publishing. Manifest-backed restores recover original names from Windows mappings and can resume by skipping matching Android files. Read-only root backup is optional. Restores use Android-managed shared storage.
