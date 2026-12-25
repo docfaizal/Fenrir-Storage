@@ -8,6 +8,7 @@ use eframe::egui;
 
 use crate::adb::{Adb, Capabilities, Device, RootChecks};
 use crate::browser::{self, Entry, Record};
+use crate::transfer::Progress;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pane {
@@ -66,6 +67,8 @@ pub enum Event {
     History(PathBuf, Result<Vec<Record>, String>),
     Measured(Pane, u64, u64, Result<u64, String>),
     Picked(Option<PathBuf>),
+    TransferProgress(Progress),
+    TransferFinished(Result<String, String>),
 }
 
 pub fn publish(tx: &SyncSender<Event>, context: &egui::Context, event: Event) {

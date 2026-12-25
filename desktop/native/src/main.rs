@@ -2,6 +2,7 @@
 
 mod adb;
 mod browser;
+mod transfer;
 mod ui;
 mod worker;
 

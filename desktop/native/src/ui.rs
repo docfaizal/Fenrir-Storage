@@ -3,7 +3,7 @@ mod view;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread;
 use std::time::Instant;
@@ -12,6 +12,7 @@ use eframe::egui;
 
 use crate::adb::{self, Capabilities, Device, DeviceState};
 use crate::browser::{Entry, MAX_MEASURE_ROOTS, Record, Tree};
+use crate::transfer::{Conflict, Job, Method, Progress, Transfer};
 use crate::worker::{self, Event, Listing, LocalRequest, Pane, RemoteRequest};
 use view::{Navigation, TreeAction};
 
@@ -47,6 +48,13 @@ struct Fenrir {
     records: Vec<Record>,
     diagnostics: VecDeque<String>,
     notice: Option<String>,
+    transfer_method: Method,
+    conflict: Conflict,
+    verify_source: bool,
+    transfer_prompt: Option<bool>,
+    transfer_cancel: Option<Arc<AtomicBool>>,
+    transfer_progress: Option<Progress>,
+    transfer_result: Option<String>,
 }
 
 impl Fenrir {
@@ -99,6 +107,13 @@ impl Fenrir {
             records: Vec::new(),
             diagnostics: VecDeque::new(),
             notice: None,
+            transfer_method: Method::Auto,
+            conflict: Conflict::Stop,
+            verify_source: false,
+            transfer_prompt: None,
+            transfer_cancel: None,
+            transfer_progress: None,
+            transfer_result: None,
         };
         app.reset_windows(None);
         app.refresh_devices();
@@ -330,9 +345,57 @@ impl Fenrir {
                         self.open_windows(&path);
                     }
                 }
+                Event::TransferProgress(progress) => self.transfer_progress = Some(progress),
+                Event::TransferFinished(result) => {
+                    self.transfer_cancel = None;
+                    self.transfer_progress = None;
+                    match result {
+                        Ok(message) => {
+                            self.log(message.clone());
+                            self.transfer_result = Some(message);
+                        }
+                        Err(error) => self.report(error),
+                    }
+                }
                 _ => {}
             }
         }
+    }
+
+    fn start_transfer(&mut self, restore: bool, context: &egui::Context) {
+        let Some(device) = self.device().filter(|device| device.state == DeviceState::Authorized).cloned() else { return; };
+        let Some(windows) = self.windows.nodes.get(self.windows.current).map(|node| node.entry.path.clone()).filter(|path| !path.as_os_str().is_empty()) else { return; };
+        let job = if restore {
+            let Some(android) = self.android.nodes.get(self.android.current).map(|node| node.entry.path.clone()) else { return; };
+            Job::Restore {
+                source: windows,
+                selection: selected_paths(&self.windows).into_iter().map(|(path, _)| path).collect(),
+                destination: android,
+                conflict: self.conflict,
+            }
+        } else {
+            Job::Backup {
+                root: self.use_root,
+                selection: selected_paths(&self.android).into_iter().map(|(path, _)| path).collect(),
+                destination: windows,
+                verify_source: self.verify_source,
+            }
+        };
+        self.notice = None;
+        self.transfer_result = None;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.transfer_cancel = Some(cancel.clone());
+        let method = self.transfer_method;
+        let context = context.clone();
+        let tx = self.event_sender.clone();
+        thread::spawn(move || {
+            let result = Transfer::execute(device, job, method, &cancel, &mut |progress| {
+                if tx.try_send(Event::TransferProgress(progress)).is_ok() {
+                    context.request_repaint();
+                }
+            }).map_err(|error| error.to_string());
+            worker::publish(&tx, &context, Event::TransferFinished(result));
+        });
     }
 
     fn record_listing<K: ListingPath>(&mut self, pane: Pane, index: usize, listing: Listing<K>) {
@@ -638,6 +701,14 @@ fn selected_paths<K: Clone>(tree: &Tree<K>) -> Vec<(K, Option<u64>)> {
             (entry.path.clone(), entry.bytes)
         })
         .collect()
+}
+
+impl Drop for Fenrir {
+    fn drop(&mut self) {
+        if let Some(cancel) = &self.transfer_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 fn set_size<K>(tree: &mut Tree<K>, revision: u64, result: &Result<u64, String>) -> bool {

@@ -195,7 +195,7 @@ impl Adb {
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "ADB was not found. Set FENRIR_ADB, add official Platform Tools to PATH, or place platform-tools beside Fenrir.exe."))
     }
 
-    fn command(&self, args: &[&str]) -> Command {
+    pub(crate) fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(&self.path);
         command
             .args(args)
@@ -221,7 +221,7 @@ impl Adb {
         Ok((line.into(), self.devices()?))
     }
 
-    fn devices(&self) -> io::Result<Vec<Device>> {
+    pub(crate) fn devices(&self) -> io::Result<Vec<Device>> {
         let bytes = checked(capture(self.command(&["devices", "-l"]), REQUEST_TIMEOUT)?)?;
         Ok(parse_devices(&String::from_utf8_lossy(&bytes)))
     }
@@ -490,11 +490,11 @@ fn probe(
     })
 }
 
-fn quote(path: &str) -> String {
+pub(crate) fn quote(path: &str) -> String {
     format!("'{}'", path.replace('\'', "'\\''"))
 }
 
-fn as_user(command: &str, root: bool) -> String {
+pub(crate) fn as_user(command: &str, root: bool) -> String {
     if root {
         format!("su -c {}", quote(command))
     } else {

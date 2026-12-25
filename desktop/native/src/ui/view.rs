@@ -397,11 +397,42 @@ impl Fenrir {
                 ));
         });
         ui.horizontal_wrapped(|ui| {
-            transfer_arrow(ui, "Backup", false, "Backup would copy the checked Android items into the current Windows directory. Transfers are disabled until the transfer engine is ready.");
-            transfer_arrow(ui, "Restore", true, "Restore would copy the checked Windows items into the current Android directory. Transfers are disabled until the transfer engine is ready.");
+            for (restore, label) in [(false, "Backup"), (true, "Restore")] {
+                let disabled = self.transfer_unavailable(restore);
+                let help = disabled.unwrap_or(if restore {
+                    "Review settings before copying checked Windows items into the current Android directory."
+                } else {
+                    "Review settings before copying checked Android items into a new Windows backup folder."
+                });
+                if transfer_arrow(ui, label, restore, disabled.is_none(), help).clicked() {
+                    self.transfer_prompt = Some(restore);
+                }
+            }
             ui.separator();
-            ui.label(RichText::new("Transfers disabled").color(MUTED))
-                .on_hover_text("This build supports browsing and selection. It makes no changes to source or destination files.");
+            if let Some(cancel) = &self.transfer_cancel {
+                if let Some(progress) = self.transfer_progress {
+                    let rate = progress.bytes_per_second as u64;
+                    let mut message = format!("{} · {} · {}/s", progress.stage, byte_label(progress.bytes), byte_label(rate));
+                    if let Some(total) = progress.total.filter(|total| *total > 0) {
+                        let remaining = total.saturating_sub(progress.bytes);
+                        if rate > 0 { message.push_str(&format!(" · ~{} s left", remaining / rate)); }
+                        ui.add(egui::ProgressBar::new((progress.bytes as f64 / total as f64).clamp(0.0, 1.0) as f32).desired_width(150.0));
+                    }
+                    ui.label(message);
+                } else {
+                    ui.label("Preparing transfer…");
+                }
+                let cancelling = cancel.load(Ordering::Relaxed);
+                if action(ui, if cancelling { "Cancelling…" } else { "Cancel" }, !cancelling,
+                    "Stop at the next safe boundary. An incomplete transfer can leave staged data or already-published verified files.",
+                    "Waiting for the transfer worker to stop.").clicked() {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            } else if let Some(result) = &self.transfer_result {
+                ui.label(RichText::new(result).color(MUTED));
+            } else {
+                ui.label(RichText::new("Ready when both locations and a selection are set").color(MUTED));
+            }
             if let Some(notice) = &self.notice {
                 ui.label(RichText::new(display_text(notice)).color(ERROR));
                 if action(ui, "Dismiss", true, "Clear this status message. It remains in the session history.", "").clicked() {
@@ -411,7 +442,75 @@ impl Fenrir {
         });
     }
 
+    fn transfer_unavailable(&self, restore: bool) -> Option<&'static str> {
+        if self.transfer_cancel.is_some() {
+            Some("Wait for the active transfer to finish or cancel it.")
+        } else if self.probe_pending || !self.device().is_some_and(|device| device.state == DeviceState::Authorized) {
+            Some("Choose an authorized Android device and wait for its capability check.")
+        } else if self.current_windows().is_none_or(|path| path.as_os_str().is_empty()) {
+            Some("Open a Windows directory first.")
+        } else if self.android.nodes.get(self.android.current).is_none() || self.capabilities.is_none() {
+            Some("Open an accessible Android storage location.")
+        } else if restore && self.use_root {
+            Some("Switch to shared storage to restore using Android's normal permissions.")
+        } else if restore && self.windows.roots.is_empty() || !restore && self.android.roots.is_empty() {
+            Some("Check the files or folders in the source pane first.")
+        } else {
+            None
+        }
+    }
+
+    fn transfer_options(&mut self, context: &Context) {
+        let Some(restore) = self.transfer_prompt else { return; };
+        let mut open = true;
+        let mut start = false;
+        let mut cancel = false;
+        egui::Window::new(if restore { "Confirm restore to Android" } else { "Confirm backup to Windows" })
+            .open(&mut open).collapsible(false).resizable(false).show(context, |ui| {
+                let selected = if restore { self.windows.roots.len() } else { self.android.roots.len() };
+                ui.label(format!("{selected} selected file(s) or folder(s)"));
+                if restore {
+                    if let Some(folder) = self.android.nodes.get(self.android.current) {
+                        ui.label(&folder.entry.path);
+                    }
+                } else if let Some(folder) = self.current_windows() {
+                    ui.label(folder.display().to_string());
+                }
+                egui::ComboBox::from_id_salt("transfer-method").selected_text(self.transfer_method.label()).show_ui(ui, |ui| {
+                    for method in [Method::Auto, Method::Tar, Method::Direct] {
+                        ui.selectable_value(&mut self.transfer_method, method, method.label()).on_hover_text(match method {
+                            Method::Auto => "Use TAR for folders and uncompressed Direct ADB for eligible large single files.",
+                            Method::Tar => "Stream uncompressed files and folders in batches without keeping a TAR archive.",
+                            Method::Direct => "Copy one regular file using uncompressed ADB sync. Rooted reads require TAR.",
+                        });
+                    }
+                }).response.on_hover_text("Choose how to send bytes between Windows and Android.");
+                if restore {
+                    egui::ComboBox::from_id_salt("restore-conflicts").selected_text(self.conflict.label()).show_ui(ui, |ui| {
+                        for policy in [Conflict::Stop, Conflict::Replace, Conflict::Resume] {
+                            ui.selectable_value(&mut self.conflict, policy, policy.label()).on_hover_text(match policy {
+                                Conflict::Stop => "Abort before publishing if a destination file already exists.",
+                                Conflict::Replace => "Replace existing regular files with verified copies. Windows source files are only read.",
+                                Conflict::Resume => "Keep byte-identical destination files and stop if an existing file differs.",
+                            });
+                        }
+                    }).response.on_hover_text("Choose what happens to existing Android files.");
+                } else {
+                    ui.checkbox(&mut self.verify_source, "Compare hashes with Android").on_hover_text("Read each original file again on Android and compare its SHA-256. This can take as long as another full read.");
+                }
+                let disabled = self.transfer_unavailable(restore);
+                ui.horizontal(|ui| {
+                    cancel = action(ui, "Cancel", true, "Return to browsing without starting a transfer.", "").clicked();
+                    start = action(ui, if restore { "Start restore" } else { "Start backup" }, disabled.is_none(),
+                        "Start with the selected items, destination and settings shown above.", disabled.unwrap_or_default()).clicked();
+                });
+            });
+        if !open || cancel || start { self.transfer_prompt = None; }
+        if start { self.start_transfer(restore, context); }
+    }
+
     fn overlays(&mut self, context: &Context) {
+        self.transfer_options(context);
         let mut history = self.show_history;
         egui::Window::new("History")
             .open(&mut history)
@@ -1088,10 +1187,12 @@ fn pane_footer<K: Clone + Eq + std::hash::Hash>(
     actions
 }
 
-fn transfer_arrow(ui: &mut Ui, label: &str, reverse: bool, help: &str) {
+fn transfer_arrow(ui: &mut Ui, label: &str, reverse: bool, enabled: bool, help: &str) -> egui::Response {
     let response = ui
-        .add_enabled(false, egui::Button::new("").min_size(vec2(110.0, 29.0)))
+        .add_enabled(enabled, egui::Button::new("").min_size(vec2(110.0, 29.0)))
+        .on_hover_text(help)
         .on_disabled_hover_text(help);
+    let color = if enabled { TEXT } else { MUTED };
     let center = response.rect.center();
     let (x, direction) = if reverse {
         (center.x - 34.0, -1.0)
@@ -1101,17 +1202,18 @@ fn transfer_arrow(ui: &mut Ui, label: &str, reverse: bool, help: &str) {
     ui.painter().arrow(
         pos2(x - direction * 5.0, center.y),
         vec2(direction * 10.0, 0.0),
-        Stroke::new(1.3, MUTED),
+        Stroke::new(1.3, color),
     );
     text_at(
         ui,
         center.x + if reverse { 7.0 } else { -7.0 },
         center.y,
         label,
-        MUTED,
+        color,
         Align2::CENTER_CENTER,
         14.0,
     );
+    response
 }
 
 fn text_at(ui: &Ui, x: f32, y: f32, text: &str, color: Color32, anchor: Align2, size: f32) {
