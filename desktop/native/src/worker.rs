@@ -1,4 +1,7 @@
+
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::time::{Duration, Instant};
 
@@ -8,52 +11,43 @@ use crate::adb::{Adb, Capabilities, Device, RootChecks};
 use crate::browser::{self, Entry, Record};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Panel {
-    Backup,
-    Destination,
-    Restore,
-}
+pub enum Pane { Android, Windows }
 
-pub enum Request {
+pub enum RemoteRequest {
     Refresh(u64),
     Roster(Vec<Device>),
     Probe(u64, Device),
-    Remote {
-        panel: Panel,
-        location: u64,
-        index: usize,
-        serial: String,
-        path: String,
-        root: bool,
+    Browse {
+        epoch: u64, index: usize, serial: String, path: String, root: bool,
     },
-    Local {
-        location: u64,
-        index: usize,
-        path: PathBuf,
+    Measure {
+        epoch: u64, revision: u64, serial: String, paths: Vec<(String, Option<u64>)>, root: bool,
     },
-    MeasureRemote {
-        location: u64,
-        revision: u64,
-        serial: String,
-        paths: Vec<String>,
-        root: bool,
-    },
-    MeasureLocal {
-        location: u64,
-        revision: u64,
-        paths: Vec<(PathBuf, Option<u64>)>,
-    },
+}
+
+pub enum LocalRequest {
+    Drives(u64),
+    Browse { epoch: u64, index: usize, path: PathBuf },
+    History(PathBuf),
+    Measure { epoch: u64, revision: u64, paths: Vec<(PathBuf, Option<u64>)> },
+}
+
+pub struct Listing<K> {
+    pub entries: Result<Vec<Entry<K>>, String>,
+    pub elapsed: Duration,
+    pub available: Option<u64>,
 }
 
 pub enum Event {
     Host(u64, Result<(String, Vec<Device>), String>),
     Devices(u64, Option<Vec<Device>>),
     Probed(u64, Result<Capabilities, String>),
-    Remote(Panel, u64, usize, Result<Vec<Entry<String>>, String>),
-    Local(u64, usize, Result<Vec<Entry<PathBuf>>, String>),
-    Catalog(u64, Result<Vec<Record>, String>),
-    Measured(Panel, u64, u64, Result<u64, String>),
-    Picked(Panel, Option<PathBuf>),
+    Remote(u64, usize, Listing<String>),
+    Local(u64, usize, Listing<PathBuf>),
+    Drives(u64, Vec<Entry<PathBuf>>),
+    History(PathBuf, Result<Vec<Record>, String>),
+    Measured(Pane, u64, u64, Result<u64, String>),
+    Picked(Option<PathBuf>),
 }
 
 pub fn publish(tx: &SyncSender<Event>, context: &egui::Context, event: Event) {
@@ -62,23 +56,25 @@ pub fn publish(tx: &SyncSender<Event>, context: &egui::Context, event: Event) {
     }
 }
 
-pub fn run(requests: Receiver<Request>, tx: SyncSender<Event>, context: egui::Context) {
+pub fn run_remote(
+    requests: Receiver<RemoteRequest>,
+    tx: SyncSender<Event>,
+    context: egui::Context,
+    current: Arc<AtomicU64>,
+) {
     let mut adb = None;
     let mut tracker = None;
     let mut roots = RootChecks::default();
     for request in requests {
         let event = match request {
-            Request::Refresh(ticket) => {
-                // Drop the old notification client on the worker, never on the GUI thread.
+            RemoteRequest::Refresh(ticket) => {
                 drop(tracker.take());
+                adb = None;
                 let result = Adb::discover().and_then(|candidate| {
                     let info = candidate.start()?;
                     adb = Some(candidate);
                     Ok(info)
                 });
-                if result.is_err() {
-                    adb = None;
-                }
                 publish(&tx, &context, Event::Host(ticket, message(result)));
                 if let Some(adb) = &adb {
                     let events = tx.clone();
@@ -92,83 +88,70 @@ pub fn run(requests: Receiver<Request>, tx: SyncSender<Event>, context: egui::Co
                 }
                 continue;
             }
-            Request::Roster(devices) => {
+            RemoteRequest::Roster(devices) => {
                 roots.observe(&devices);
                 continue;
             }
-            Request::Probe(ticket, device) => Event::Probed(
-                ticket,
-                with_adb(adb.as_ref(), |adb| adb.probe(&device, &mut roots)),
+            RemoteRequest::Probe(ticket, device) => Event::Probed(
+                ticket, with_adb(adb.as_ref(), |adb| adb.probe(&device, &mut roots)),
             ),
-            Request::Remote {
-                panel,
-                location,
-                index,
-                serial,
-                path,
-                root,
-            } => {
-                let result =
-                    with_adb(adb.as_ref(), |adb| adb.folders(&serial, &path, root)).map(|names| {
-                        names
-                            .into_iter()
-                            .map(|name| Entry {
-                                path: format!("{path}/{name}"),
-                                label: name,
-                                bytes: None,
-                                expandable: true,
-                            })
-                            .collect()
-                    });
-                Event::Remote(panel, location, index, result)
+            RemoteRequest::Browse { epoch, index, serial, path, root } => {
+                if current.load(Ordering::Relaxed) != epoch { continue; }
+                let started = Instant::now();
+                let entries = with_adb(adb.as_ref(), |adb| adb.entries(&serial, &path, root));
+                Event::Remote(epoch, index, Listing { entries, elapsed: started.elapsed(), available: None })
             }
-            Request::Local {
-                location,
-                index,
-                path,
-            } => {
-                let mut folders = message(browser::local_folders(&path));
-                if index == 0 {
-                    let catalog = message(browser::legacy_catalog(&path));
-                    let history = catalog.map(|(archives, history)| {
-                        if let Ok(folders) = &mut folders {
-                            folders.extend(archives);
-                        }
-                        history
-                    });
-                    publish(&tx, &context, Event::Catalog(location, history));
-                }
-                Event::Local(location, index, folders)
-            }
-            Request::MeasureRemote {
-                location,
-                revision,
-                serial,
-                paths,
-                root,
-            } => {
+            RemoteRequest::Measure { epoch, revision, serial, paths, root } => {
+                if current.load(Ordering::Relaxed) != epoch { continue; }
                 let result = with_adb(adb.as_ref(), |adb| {
                     let deadline = Instant::now() + Duration::from_secs(20);
-                    let mut total = 0_u64;
-                    for path in paths {
+                    paths.into_iter().try_fold(0_u64, |total, (path, known)| {
+                        if current.load(Ordering::Relaxed) != epoch {
+                            return Err(std::io::Error::other("Android storage changed."));
+                        }
                         let remaining = deadline.saturating_duration_since(Instant::now());
                         if remaining.is_zero() {
                             return Err(std::io::Error::new(
-                                std::io::ErrorKind::TimedOut,
-                                "Measurement timed out. Select fewer folders.",
+                                std::io::ErrorKind::TimedOut, "Measurement timed out. Select fewer folders.",
                             ));
                         }
-                        total = add(total, adb.folder_size(&serial, &path, root, remaining)?)?;
-                    }
-                    Ok(total)
+                        let bytes = match known {
+                            Some(bytes) => bytes,
+                            None => adb.folder_size(&serial, &path, root, remaining)?,
+                        };
+                        add(total, bytes)
+                    })
                 });
-                Event::Measured(Panel::Backup, location, revision, result)
+                Event::Measured(Pane::Android, epoch, revision, result)
             }
-            Request::MeasureLocal {
-                location,
-                revision,
-                paths,
-            } => {
+        };
+        publish(&tx, &context, event);
+    }
+}
+
+pub fn run_local(
+    requests: Receiver<LocalRequest>,
+    tx: SyncSender<Event>,
+    context: egui::Context,
+    current: Arc<AtomicU64>,
+) {
+    for request in requests {
+        let event = match request {
+            LocalRequest::Drives(epoch) => Event::Drives(epoch, browser::windows_drives()),
+            LocalRequest::Browse { epoch, index, path } => {
+                if current.load(Ordering::Relaxed) != epoch { continue; }
+                let started = Instant::now();
+                let entries = message(browser::local_entries(&path));
+                let elapsed = started.elapsed();
+                let available = if entries.is_ok() { browser::disk_space(&path) } else { None };
+                Event::Local(epoch, index, Listing { entries, elapsed, available })
+            }
+            LocalRequest::History(path) => {
+                let result = message(browser::legacy_catalog(&path)).map(|(_, history)| history);
+                Event::History(path, result)
+            }
+            LocalRequest::Measure { epoch, revision, paths } => {
+                if current.load(Ordering::Relaxed) != epoch { continue; }
                 let deadline = Instant::now() + Duration::from_secs(15);
                 let result = paths.into_iter().try_fold(0_u64, |total, (path, known)| {
                     let bytes = match known {
@@ -177,7 +160,7 @@ pub fn run(requests: Receiver<Request>, tx: SyncSender<Event>, context: egui::Co
                     };
                     add(total, bytes)
                 });
-                Event::Measured(Panel::Restore, location, revision, message(result))
+                Event::Measured(Pane::Windows, epoch, revision, message(result))
             }
         };
         publish(&tx, &context, event);
@@ -188,15 +171,10 @@ fn message<T>(result: std::io::Result<T>) -> Result<T, String> {
     result.map_err(|error| error.to_string())
 }
 
-fn with_adb<T>(
-    adb: Option<&Adb>,
-    job: impl FnOnce(&Adb) -> std::io::Result<T>,
-) -> Result<T, String> {
+fn with_adb<T>(adb: Option<&Adb>, job: impl FnOnce(&Adb) -> std::io::Result<T>) -> Result<T, String> {
     message(job(adb.ok_or_else(|| String::from("ADB is unavailable."))?))
 }
 
 fn add(total: u64, size: u64) -> std::io::Result<u64> {
-    total
-        .checked_add(size)
-        .ok_or_else(|| std::io::Error::other("Selected size overflow."))
+    total.checked_add(size).ok_or_else(|| std::io::Error::other("Selected size overflow."))
 }

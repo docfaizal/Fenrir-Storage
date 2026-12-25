@@ -1,3 +1,5 @@
+use crate::browser::Entry;
+
 use std::collections::HashMap;
 use std::env;
 use std::io::{self, Read, Write};
@@ -81,7 +83,7 @@ pub fn parse_devices(line_list: &str) -> Vec<Device> {
                 "Emulator"
             } else if usb {
                 "USB"
-            } else if serial.contains(':') || serial.contains("._adb-tls-connect._tcp") {
+            } else if serial.parse::<SocketAddr>().is_ok() || serial.trim_end_matches('.').ends_with("._adb-tls-connect._tcp") {
                 "Wireless / TCP"
             } else {
                 "Unknown"
@@ -139,6 +141,8 @@ impl Root {
 #[derive(Clone, Debug)]
 pub struct Capabilities {
     pub model: String,
+    pub name: String,
+    pub connection: &'static str,
     pub android: String,
     pub root: Root,
     pub shared: bool,
@@ -226,20 +230,22 @@ impl Adb {
     }
 
     pub fn probe(&self, device: &Device, roots: &mut RootChecks) -> io::Result<Capabilities> {
-        probe(device, roots, |args, timeout| {
-            capture(self.command(args), timeout)
-        })
+        let mut capabilities = probe(device, roots, |args, timeout| capture(self.command(args), timeout))?;
+        if capabilities.connection == "Unknown"
+            && let Ok(output) = capture(self.command(&["-s", &device.serial, "get-devpath"]), Duration::from_secs(2))
+            && output.success
+            && usb_devpath(String::from_utf8_lossy(&output.stdout).trim())
+        {
+            capabilities.connection = "USB";
+        }
+        Ok(capabilities)
     }
 
-    pub fn folders(&self, serial: &str, path: &str, root: bool) -> io::Result<Vec<String>> {
+    pub fn entries(&self, serial: &str, path: &str, root: bool) -> io::Result<Vec<Entry<String>>> {
         let command = folder_command(path, root);
-        // exec-out preserves NUL separators and literal LF characters in Windows pipes.
-        // It does not preserve the remote exit code, so success requires the final marker.
-        let output = checked(capture(
-            self.command(&["-s", serial, "exec-out", &command]),
-            REQUEST_TIMEOUT,
-        )?)?;
-        parse_folder_response(&output)
+        // exec-out preserves the framing and filenames containing newlines.
+        let output = checked(capture(self.command(&["-s", serial, "exec-out", &command]), REQUEST_TIMEOUT)?)?;
+        parse_entries(&output, path)
     }
 
     pub fn folder_size(
@@ -427,7 +433,7 @@ fn probe(
     }
     let serial = &device.serial;
     let script = concat!(
-        "printf 'model=%s\\nandroid=%s\\n' \"$(getprop ro.product.model)\" \"$(getprop ro.build.version.release)\"; ",
+        "printf 'model=%s\\nandroid=%s\\nmarket=%s\\n' \"$(getprop ro.product.model)\" \"$(getprop ro.build.version.release)\" \"$(getprop ro.product.marketname)\"; ",
         "if [ -d /storage/emulated/0 ] && [ -r /storage/emulated/0 ] && [ -x /storage/emulated/0 ]; then echo shared=1; fi; ",
         "if command -v tar >/dev/null 2>&1 && tar --help >/dev/null 2>&1; then echo tar=1; fi; ",
         "if find . -maxdepth 0 -print0 >/dev/null 2>&1; then echo browse=1; fi; ",
@@ -457,8 +463,11 @@ fn probe(
             REQUEST_TIMEOUT,
         )
         .is_ok_and(|output| output.success);
+    let model = prop("model").unwrap_or(&device.model);
     Ok(Capabilities {
-        model: prop("model").unwrap_or(&device.model).into(),
+        model: model.into(),
+        name: friendly_model(model, prop("market")).into(),
+        connection: device.connection,
         android: prop("android").unwrap_or("Unknown").into(),
         root,
         shared: prop("shared") == Some("1"),
@@ -481,21 +490,72 @@ fn as_user(command: &str, root: bool) -> String {
     }
 }
 
+pub fn friendly_model<'a>(model: &'a str, market: Option<&'a str>) -> &'a str {
+    // Regional POCO X7 Pro model IDs. The rodin codename is shared with another model.
+    match model.trim() {
+        "2412DPC0AI" | "2412DPC0AG" => "POCO X7 Pro",
+        _ => market.filter(|name| !name.eq_ignore_ascii_case("unknown")).unwrap_or(model),
+    }
+}
+
+fn usb_devpath(path: &str) -> bool {
+    path.starts_with("usb:") || path.to_ascii_lowercase().starts_with(r"\\?\usb#")
+}
+
 fn folder_command(path: &str, root: bool) -> String {
+    // A slash cannot occur inside a basename. This keeps literal newlines unambiguous,
+    // with stat batched by find rather than one launch per item.
     let listing = format!(
-        "cd {} && find . -mindepth 1 -maxdepth 1 -type d -print0",
+        "cd {} && if command -v stat >/dev/null 2>&1; then printf M; find . -mindepth 1 -maxdepth 1 \\( -type d -o -type f \\) -exec stat -c '%f %s %Y %n/' '{{}}' +; else printf D; find . -mindepth 1 -maxdepth 1 -type d -print0; fi",
         quote(path)
     );
     format!("{} && printf 'FENRIR-END\\000'", as_user(&listing, root))
 }
 
-fn parse_folder_response(bytes: &[u8]) -> io::Result<Vec<String>> {
+fn parse_entries(bytes: &[u8], parent: &str) -> io::Result<Vec<Entry<String>>> {
     let records = bytes.strip_suffix(b"FENRIR-END\0").ok_or_else(|| {
-        io::Error::other(
-            "Folder enumeration did not complete. Check storage permissions or reconnect.",
-        )
+        io::Error::other("Directory enumeration did not complete. Check permissions or reconnect.")
     })?;
-    parse_folders(records)
+    let mut entries = Vec::new();
+    if let Some(mut records) = records.strip_prefix(b"M") {
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "ADB returned invalid directory metadata.");
+        while !records.is_empty() {
+            let header = records.windows(3).position(|part| part == b" ./").ok_or_else(invalid)?;
+            let mut fields = std::str::from_utf8(&records[..header]).map_err(|_| invalid())?.split_whitespace();
+            let mode = fields.next().and_then(|mode| u32::from_str_radix(mode, 16).ok()).ok_or_else(invalid)?;
+            let bytes = fields.next().and_then(|bytes| bytes.parse::<u64>().ok()).ok_or_else(invalid)?;
+            let modified = fields.next().and_then(|date| date.parse::<i64>().ok()).ok_or_else(invalid)?;
+            records = &records[header + 3..];
+            let end = records.iter().position(|byte| *byte == b'/').ok_or_else(invalid)?;
+            let name = std::str::from_utf8(&records[..end]).map_err(|_| invalid())?;
+            if name.is_empty() || name == "." || name == ".." || records.get(end + 1) != Some(&b'\n') {
+                return Err(invalid());
+            }
+            records = &records[end + 2..];
+            let expandable = mode & 0xf000 == 0x4000;
+            if expandable || mode & 0xf000 == 0x8000 {
+                entries.push(Entry {
+                    path: format!("{parent}/{name}"), label: name.into(), bytes: (!expandable).then_some(bytes),
+                    expandable, modified: Some(modified), hidden: name.starts_with('.'),
+                });
+            }
+            if entries.len() > 5_000 {
+                return Err(io::Error::other("This directory exceeds the 5,000-entry browsing limit."));
+            }
+        }
+    } else if let Some(records) = records.strip_prefix(b"D") {
+        entries = parse_folders(records)?.into_iter().map(|name| {
+            let hidden = name.starts_with('.');
+            let mut entry = Entry::folder(format!("{parent}/{name}"), name);
+            entry.hidden = hidden;
+            entry
+        }).collect();
+    } else {
+        return Err(io::Error::other("ADB returned an unrecognized directory listing."));
+    }
+    entries.sort_unstable_by(|left, right| right.expandable.cmp(&left.expandable).then_with(|| left.label.cmp(&right.label)));
+    entries.dedup_by(|left, right| left.path == right.path);
+    Ok(entries)
 }
 
 fn parse_folders(bytes: &[u8]) -> io::Result<Vec<String>> {
@@ -644,11 +704,24 @@ mod tests {
 
     #[test]
     fn authoritative_end_marker_rejects_partial_exec_out() {
-        assert_eq!(
-            parse_folder_response(b"./line\nbreak\0FENRIR-END\0").unwrap(),
-            ["line\nbreak"]
-        );
-        assert!(parse_folder_response(b"./partial\0").is_err());
+        let entries = parse_entries(b"M41ed 4096 1767225600 ./line\nbreak/\n81a4 18 1767225600 ./.file/\nFENRIR-END\0", "/storage").unwrap();
+        assert_eq!(entries[0].label, "line\nbreak");
+        assert!(entries[0].expandable);
+        assert_eq!(entries[1].bytes, Some(18));
+        assert!(entries[1].hidden);
+        assert_eq!(entries[1].modified, Some(1_767_225_600));
+        assert!(parse_entries(b"M81a4 2 0 ./partial/\n", "/storage").is_err());
+        assert_eq!(parse_entries(b"D./folder\0FENRIR-END\0", "/storage").unwrap()[0].path, "/storage/folder");
+    }
+
+    #[test]
+    fn only_known_models_and_transport_markers_are_resolved() {
+        assert_eq!(friendly_model("2412DPC0AI", None), "POCO X7 Pro");
+        assert_eq!(friendly_model("rodin", None), "rodin");
+        assert_eq!(friendly_model("raw-id", Some("Marketing name")), "Marketing name");
+        assert!(usb_devpath("usb:3-1"));
+        assert!(!usb_devpath("unknown"));
+        assert_eq!(parse_devices("text:maybe device transport_id:1")[0].connection, "Unknown");
     }
 
     #[test]

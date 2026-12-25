@@ -1,34 +1,29 @@
-use std::collections::VecDeque;
-use std::path::PathBuf;
+
+mod view;
+
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread;
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui;
 
-use crate::adb::{self, Capabilities, Device, DeviceState, Root};
+use crate::adb::{self, Capabilities, Device, DeviceState};
 use crate::browser::{Entry, MAX_MEASURE_ROOTS, Record, Tree};
-use crate::worker::{self, Event, Panel, Request};
-
-const MUTED: Color32 = Color32::from_rgb(165, 176, 192);
-const GOOD: Color32 = Color32::from_rgb(111, 206, 164);
-const AMBER: Color32 = Color32::from_rgb(228, 179, 105);
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Tab {
-    Backup,
-    Restore,
-    History,
-}
+use crate::worker::{self, Event, Listing, LocalRequest, Pane, RemoteRequest};
+use view::{Navigation, TreeAction};
 
 struct Fenrir {
-    tab: Tab,
-    requests: SyncSender<Request>,
+    remote: SyncSender<RemoteRequest>,
+    local: SyncSender<LocalRequest>,
     event_sender: SyncSender<Event>,
     events: Receiver<Event>,
+    android_epoch: Arc<AtomicU64>,
+    windows_epoch: Arc<AtomicU64>,
     host_ticket: u64,
     probe_ticket: u64,
-    remote_location: u64,
-    local_location: u64,
     adb_status: String,
     watching: bool,
     refresh_pending: bool,
@@ -38,72 +33,65 @@ struct Fenrir {
     devices: Vec<Device>,
     capabilities: Option<Capabilities>,
     use_root: bool,
-    backup: Tree<String>,
-    destination_tree: Tree<String>,
-    restore: Tree<PathBuf>,
-    backup_to: Option<PathBuf>,
-    restore_from: Option<PathBuf>,
-    restore_to: Option<String>,
-    records: Vec<Record>,
+    android: Tree<String>,
+    windows: Tree<PathBuf>,
+    available: HashMap<usize, u64>,
+    first_drive: bool,
+    split: f32,
+    active: Pane,
+    android_hidden: bool,
+    windows_hidden: bool,
+    show_history: bool,
+    show_settings: bool,
+    history_path: Option<PathBuf>,
     history_notice: String,
+    records: Vec<Record>,
     diagnostics: VecDeque<String>,
     notice: Option<String>,
 }
 
 impl Fenrir {
     fn new(context: &egui::Context) -> Self {
-        let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = Color32::from_rgb(20, 25, 32);
-        visuals.selection.bg_fill = Color32::from_rgb(43, 83, 120);
-        context.set_visuals(visuals);
-        let (requests, jobs) = sync_channel(24);
-        let (event_sender, events) = sync_channel(32);
+        view::configure(context);
+        let (remote, remote_jobs) = sync_channel(24);
+        let (local, local_jobs) = sync_channel(24);
+        let (event_sender, events) = sync_channel(64);
+        let android_epoch = Arc::new(AtomicU64::new(0));
+        let windows_epoch = Arc::new(AtomicU64::new(0));
+
         let repaint = context.clone();
-        let worker_sender = event_sender.clone();
-        thread::spawn(move || worker::run(jobs, worker_sender, repaint));
+        let output = event_sender.clone();
+        let generation = android_epoch.clone();
+        thread::spawn(move || worker::run_remote(remote_jobs, output, repaint, generation));
+        let repaint = context.clone();
+        let output = event_sender.clone();
+        let generation = windows_epoch.clone();
+        thread::spawn(move || worker::run_local(local_jobs, output, repaint, generation));
 
         let mut app = Self {
-            tab: Tab::Backup,
-            requests,
-            event_sender,
-            events,
-            host_ticket: 0,
-            probe_ticket: 0,
-            remote_location: 0,
-            local_location: 0,
-            adb_status: "Looking for ADB…".into(),
-            watching: false,
-            refresh_pending: false,
-            probe_pending: false,
-            picker_pending: false,
-            selected: None,
-            devices: Vec::new(),
-            capabilities: None,
-            use_root: false,
-            backup: Tree::default(),
-            destination_tree: Tree::default(),
-            restore: Tree::default(),
-            backup_to: None,
-            restore_from: None,
-            restore_to: None,
-            records: Vec::new(),
-            history_notice: "Choose a backup directory in Restore to view its legacy records."
-                .into(),
-            diagnostics: VecDeque::new(),
-            notice: None,
+            remote, local, event_sender, events, android_epoch, windows_epoch,
+            host_ticket: 0, probe_ticket: 0, adb_status: "Looking for ADB…".into(),
+            watching: false, refresh_pending: false, probe_pending: false, picker_pending: false,
+            selected: None, devices: Vec::new(), capabilities: None, use_root: false,
+            android: Tree::default(), windows: Tree::default(), available: HashMap::new(),
+            first_drive: true, split: 0.5, active: Pane::Windows, android_hidden: false,
+            windows_hidden: false, show_history: false, show_settings: false, history_path: None,
+            history_notice: "Browse to a Windows backup folder to see its history.".into(),
+            records: Vec::new(), diagnostics: VecDeque::new(), notice: None,
         };
-        app.refresh();
+        app.reset_windows(None);
+        app.refresh_devices();
         app
     }
 
-    fn send(&mut self, request: Request) -> bool {
-        match self.requests.try_send(request) {
-            Ok(()) => true,
-            Err(error) => {
-                self.report(format!("Background request could not be queued: {error}"));
-                false
-            }
-        }
+    fn send_remote(&mut self, request: RemoteRequest) -> bool {
+        if self.remote.try_send(request).is_ok() { true }
+        else { self.report("Android is busy. Try again in a moment.".into()); false }
+    }
+
+    fn send_local(&mut self, request: LocalRequest) -> bool {
+        if self.local.try_send(request).is_ok() { true }
+        else { self.report("Windows browsing is busy. Try again in a moment.".into()); false }
     }
 
     fn report(&mut self, message: String) {
@@ -112,19 +100,13 @@ impl Fenrir {
     }
 
     fn log(&mut self, message: String) {
-        let mut message = message;
-        if message.len() > 512 {
-            message = message.chars().take(256).collect();
-        }
-        if self.diagnostics.len() >= 64 {
-            self.diagnostics.pop_back();
-        }
-        self.diagnostics.push_front(message);
+        if self.diagnostics.len() >= 64 { self.diagnostics.pop_back(); }
+        self.diagnostics.push_front(message.chars().take(400).collect());
     }
 
-    fn refresh(&mut self) {
+    fn refresh_devices(&mut self) {
         let ticket = self.host_ticket.wrapping_add(1);
-        if self.send(Request::Refresh(ticket)) {
+        if self.send_remote(RemoteRequest::Refresh(ticket)) {
             self.host_ticket = ticket;
             self.refresh_pending = true;
             self.probe_pending = false;
@@ -132,28 +114,22 @@ impl Fenrir {
             self.adb_status = "Checking ADB…".into();
             self.capabilities = None;
             self.probe_ticket = self.probe_ticket.wrapping_add(1);
-            self.reset_remote();
+            self.reset_android();
         }
     }
 
     fn device(&self) -> Option<&Device> {
-        self.devices
-            .iter()
-            .find(|device| Some(device.serial.as_str()) == self.selected.as_deref())
+        self.devices.iter().find(|device| Some(device.serial.as_str()) == self.selected.as_deref())
     }
 
     fn update_devices(&mut self, mut devices: Vec<Device>, force_probe: bool) {
         let before = self.device().cloned();
-        self.send(Request::Roster(devices.clone()));
+        self.send_remote(RemoteRequest::Roster(devices.clone()));
         adb::keep_selected(&mut devices, &self.devices, self.selected.as_deref());
         self.devices = devices;
         if self.selected.is_none() {
-            self.selected = self
-                .devices
-                .iter()
-                .find(|device| device.state == DeviceState::Authorized)
-                .or(self.devices.first())
-                .map(|device| device.serial.clone());
+            self.selected = self.devices.iter().find(|device| device.state == DeviceState::Authorized)
+                .or(self.devices.first()).map(|device| device.serial.clone());
         }
         if force_probe || before.as_ref() != self.device() {
             self.probe_selected();
@@ -165,39 +141,30 @@ impl Fenrir {
         self.capabilities = None;
         self.use_root = false;
         self.probe_pending = false;
-        self.reset_remote();
-        if let Some(device) = self.device().cloned()
-            && device.state == DeviceState::Authorized
-        {
-            self.probe_pending = self.send(Request::Probe(self.probe_ticket, device));
+        self.reset_android();
+        if let Some(device) = self.device().cloned() && device.state == DeviceState::Authorized {
+            self.probe_pending = self.send_remote(RemoteRequest::Probe(self.probe_ticket, device));
         }
     }
 
-    fn reset_remote(&mut self) {
-        self.remote_location = self.remote_location.wrapping_add(1);
-        self.restore_to = None;
-        let root = self.capabilities.as_ref().and_then(|capabilities| {
-            if !capabilities.browse {
-                return None;
-            }
-            if self.use_root && capabilities.private {
-                Some(adb::PRIVATE)
-            } else if !self.use_root && capabilities.shared {
-                Some(adb::SHARED)
-            } else {
-                None
-            }
+    fn reset_android(&mut self) {
+        self.android_epoch.fetch_add(1, Ordering::Relaxed);
+        let root = self.capabilities.as_ref().and_then(|caps| {
+            if !caps.browse { return None; }
+            if self.use_root && caps.private { Some((adb::PRIVATE, "Root storage")) }
+            else if !self.use_root && caps.shared { Some((adb::SHARED, "Internal storage")) }
+            else { None }
         });
-        let entry = || {
-            root.map(|path| Entry {
-                path: path.into(),
-                label: path.into(),
-                expandable: true,
-                bytes: None,
-            })
-        };
-        self.backup.reset(entry());
-        self.destination_tree.reset(entry());
+        self.android.reset(root.map(|(path, label)| Entry::folder(path.into(), label.into())));
+        if !self.android.nodes.is_empty() { self.load_android(0); }
+    }
+
+    fn reset_windows(&mut self, location: Option<PathBuf>) {
+        self.windows_epoch.fetch_add(1, Ordering::Relaxed);
+        self.windows.reset(Some(Entry::folder(PathBuf::new(), "This PC".into())));
+        self.available.clear();
+        self.load_windows(0);
+        if let Some(path) = location { self.open_windows(&path); }
     }
 
     fn consume(&mut self) {
@@ -208,10 +175,7 @@ impl Fenrir {
                     match result {
                         Ok((version, devices)) => {
                             self.adb_status = version;
-                            self.log(format!(
-                                "ADB ready. {} transport(s) discovered.",
-                                devices.len()
-                            ));
+                            self.log(format!("ADB ready. {} transport(s) discovered.", devices.len()));
                             self.update_devices(devices, true);
                         }
                         Err(error) => {
@@ -226,163 +190,118 @@ impl Fenrir {
                         self.watching = true;
                         self.update_devices(devices, false);
                     } else {
-                        if self.watching {
-                            self.update_devices(Vec::new(), true);
-                        }
+                        if self.watching { self.update_devices(Vec::new(), true); }
                         self.watching = false;
-                        self.log("Live device notifications stopped. Use Refresh devices.".into());
+                        self.log("Live notifications stopped. Refresh devices to reconnect.".into());
                     }
                 }
                 Event::Probed(ticket, result) if ticket == self.probe_ticket => {
                     self.probe_pending = false;
                     match result {
-                        Ok(capabilities) => {
-                            self.log(format!(
-                                "Device checks completed. Root {}.",
-                                capabilities.root.label()
-                            ));
-                            self.use_root = !capabilities.shared && capabilities.private;
-                            self.capabilities = Some(capabilities);
-                            self.reset_remote();
-                            if !self.backup.nodes.is_empty() {
-                                self.backup.expand(0);
-                                self.load_remote(Panel::Backup, 0);
-                            }
+                        Ok(caps) => {
+                            self.log(format!("Device checked. Root {}.", caps.root.label()));
+                            self.capabilities = Some(caps);
+                            self.reset_android();
                         }
                         Err(error) => self.report(error),
                     }
                 }
-                Event::Remote(panel, location, index, result)
-                    if location == self.remote_location =>
-                {
-                    if let Err(error) = &result {
-                        self.log(error.clone());
-                    }
-                    self.remote_tree(panel).set_children(index, result);
+                Event::Remote(epoch, index, listing) if epoch == self.android_epoch.load(Ordering::Relaxed) => {
+                    self.record_listing(Pane::Android, index, listing);
                 }
-                Event::Local(location, index, result) if location == self.local_location => {
-                    if let Err(error) = &result {
-                        self.log(error.clone());
-                    }
-                    self.restore.set_children(index, result);
+                Event::Local(epoch, index, listing) if epoch == self.windows_epoch.load(Ordering::Relaxed) => {
+                    self.record_listing(Pane::Windows, index, listing);
                 }
-                Event::Catalog(location, result) if location == self.local_location => match result
-                {
-                    Ok(records) => {
-                        self.history_notice = if records.is_empty() {
-                            "No legacy backup records found in this directory.".into()
-                        } else {
-                            "Legacy records from the selected backup directory.".into()
-                        };
-                        self.records = records;
+                Event::Drives(epoch, drives) if epoch == self.windows_epoch.load(Ordering::Relaxed) => {
+                    let system = std::env::var("SystemDrive").ok().map(|drive| format!("{drive}\\"));
+                    let default = drives.iter().find(|drive| Some(drive.label.as_str()) == system.as_deref())
+                        .or(drives.first()).map(|entry| entry.path.clone());
+                    self.windows.set_children(0, Ok(drives), 0);
+                    if self.first_drive {
+                        self.first_drive = false;
+                        if let Some(path) = default { self.open_windows(&path); }
                     }
-                    Err(error) => {
-                        self.history_notice = error.clone();
-                        self.log(error);
+                }
+                Event::History(path, result) if self.history_path.as_ref() == Some(&path) => {
+                    match result {
+                        Ok(records) => {
+                            self.history_notice = if records.is_empty() {
+                                "No legacy backup records in this directory.".into()
+                            } else { path.display().to_string() };
+                            self.records = records;
+                        }
+                        Err(error) => {
+                            self.history_notice = error.clone();
+                            self.log(error);
+                        }
                     }
-                },
-                Event::Measured(panel, location, revision, result) => {
-                    let accepted = match panel {
-                        Panel::Backup if location == self.remote_location => {
-                            set_size(&mut self.backup, revision, &result)
-                        }
-                        Panel::Restore if location == self.local_location => {
-                            set_size(&mut self.restore, revision, &result)
-                        }
+                }
+                Event::Measured(pane, epoch, revision, result) => {
+                    let accepted = match pane {
+                        Pane::Android if epoch == self.android_epoch.load(Ordering::Relaxed) => set_size(&mut self.android, revision, &result),
+                        Pane::Windows if epoch == self.windows_epoch.load(Ordering::Relaxed) => set_size(&mut self.windows, revision, &result),
                         _ => false,
                     };
-                    if accepted && let Err(error) = result {
-                        self.report(error);
-                    }
+                    if accepted && let Err(error) = result { self.report(error); }
                 }
-                Event::Picked(panel, path) => {
+                Event::Picked(path) => {
                     self.picker_pending = false;
-                    if let Some(path) = path {
-                        match panel {
-                            Panel::Backup => self.backup_to = Some(path),
-                            Panel::Restore => {
-                                self.restore_from = Some(path.clone());
-                                self.local_location = self.local_location.wrapping_add(1);
-                                self.history_notice = "Reading legacy records…".into();
-                                self.records.clear();
-                                self.restore.reset(Some(Entry {
-                                    label: path.display().to_string(),
-                                    path,
-                                    expandable: true,
-                                    bytes: None,
-                                }));
-                                self.restore.expand(0);
-                                self.load_local(0);
-                            }
-                            Panel::Destination => {}
-                        }
-                    }
+                    if let Some(path) = path { self.open_windows(&path); }
                 }
                 _ => {}
             }
         }
     }
 
-    fn remote_tree(&mut self, panel: Panel) -> &mut Tree<String> {
-        match panel {
-            Panel::Backup => &mut self.backup,
-            Panel::Destination => &mut self.destination_tree,
-            Panel::Restore => unreachable!("restore source uses the Windows tree"),
+    fn record_listing<K: ListingPath>(&mut self, pane: Pane, index: usize, listing: Listing<K>) {
+        let Listing { entries, elapsed, available } = listing;
+        let milliseconds = elapsed.as_millis() as u64;
+        match &entries {
+            Ok(entries) => self.log(format!("{}: {} entries listed in {milliseconds} ms.", pane.label(), entries.len())),
+            Err(error) => self.log(format!("{}: {error}", pane.label())),
         }
+        if let Some(bytes) = available && pane == Pane::Windows { self.available.insert(index, bytes); }
+        K::tree(self).set_children(index, entries, milliseconds);
     }
 
-    fn load_remote(&mut self, panel: Panel, index: usize) {
-        let Some(serial) = self
-            .device()
-            .filter(|device| device.state == DeviceState::Authorized)
-            .map(|device| device.serial.clone())
-        else {
-            return;
+    fn load_android(&mut self, index: usize) {
+        if !self.android.needs_listing(index) { return; }
+        let Some(serial) = self.device().filter(|device| device.state == DeviceState::Authorized).map(|device| device.serial.clone()) else { return };
+        let queued = self.send_remote(RemoteRequest::Browse {
+            epoch: self.android_epoch.load(Ordering::Relaxed), index, serial,
+            path: self.android.nodes[index].entry.path.clone(), root: self.use_root,
+        });
+        self.android.nodes[index].loading = queued;
+    }
+
+    fn load_windows(&mut self, index: usize) {
+        if !self.windows.needs_listing(index) { return; }
+        let epoch = self.windows_epoch.load(Ordering::Relaxed);
+        let request = if index == 0 { LocalRequest::Drives(epoch) } else {
+            LocalRequest::Browse { epoch, index, path: self.windows.nodes[index].entry.path.clone() }
         };
-        let path = self.remote_tree(panel).nodes[index].entry.path.clone();
-        let queued = self.send(Request::Remote {
-            panel,
-            location: self.remote_location,
-            index,
-            serial,
-            path,
-            root: self.use_root,
-        });
-        let node = &mut self.remote_tree(panel).nodes[index];
-        node.loading = queued;
-        if !queued {
-            node.error = Some("Background worker is busy. Collapse and expand to retry.".into());
-        }
+        let queued = self.send_local(request);
+        self.windows.nodes[index].loading = queued;
     }
 
-    fn load_local(&mut self, index: usize) {
-        let path = self.restore.nodes[index].entry.path.clone();
-        let queued = self.send(Request::Local {
-            location: self.local_location,
-            index,
-            path,
-        });
-        self.restore.nodes[index].loading = queued;
-        if !queued {
-            self.restore.nodes[index].error =
-                Some("Background worker is busy. Collapse and expand to retry.".into());
+    fn open_windows(&mut self, path: &Path) {
+        let mut index = 0;
+        let ancestors: Vec<_> = path.ancestors().filter(|path| !path.as_os_str().is_empty()).collect();
+        for path in ancestors.into_iter().rev() {
+            let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
+            index = self.windows.ensure_child(index, Entry::folder(path.into(), name));
         }
+        self.windows.navigate(index);
+        self.load_windows(index);
     }
 
-    fn pick(&mut self, panel: Panel, frame: &eframe::Frame, context: &egui::Context) {
-        if self.picker_pending {
-            return;
-        }
+    fn pick(&mut self, frame: &eframe::Frame, context: &egui::Context) {
+        if self.picker_pending { return; }
         self.picker_pending = true;
         let events = self.event_sender.clone();
         let repaint = context.clone();
         #[cfg(windows)]
-        let dialog = rfd::FileDialog::new()
-            .set_parent(frame)
-            .set_title(match panel {
-                Panel::Backup => "Choose Windows backup destination",
-                _ => "Choose Windows backup directory",
-            });
+        let dialog = rfd::FileDialog::new().set_parent(frame).set_title("Browse Windows folders");
         #[cfg(not(windows))]
         let _ = frame;
         thread::spawn(move || {
@@ -390,493 +309,160 @@ impl Fenrir {
             let path = dialog.pick_folder();
             #[cfg(not(windows))]
             let path = None;
-            worker::publish(&events, &repaint, Event::Picked(panel, path));
+            worker::publish(&events, &repaint, Event::Picked(path));
         });
     }
 
-    fn measure(&mut self, panel: Panel) {
-        match panel {
-            Panel::Backup => {
-                let selection = self.backup.selection_roots();
-                if selection.len() > MAX_MEASURE_ROOTS {
-                    self.report("Measure up to 32 folders at once.".into());
+    fn measure(&mut self, pane: Pane) {
+        match pane {
+            Pane::Android => {
+                if self.android.roots.len() > MAX_MEASURE_ROOTS {
+                    self.report("Measure up to 32 selection roots at a time.".into());
                     return;
                 }
-                if let Some(device) = self.device() {
-                    let paths = selection
-                        .into_iter()
-                        .map(|index| self.backup.nodes[index].entry.path.clone())
-                        .collect();
-                    self.backup.measurement_pending = self.send(Request::MeasureRemote {
-                        location: self.remote_location,
-                        revision: self.backup.revision,
-                        serial: device.serial.clone(),
-                        paths,
-                        root: self.use_root,
+                if let Some(serial) = self.device().map(|device| device.serial.clone()) {
+                    let paths = selected_paths(&self.android);
+                    let queued = self.send_remote(RemoteRequest::Measure {
+                        epoch: self.android_epoch.load(Ordering::Relaxed), revision: self.android.revision,
+                        serial, paths, root: self.use_root,
                     });
+                    self.android.measurement_pending = queued;
                 }
             }
-            Panel::Restore => {
-                let selection = self.restore.selection_roots();
-                if selection.len() > MAX_MEASURE_ROOTS {
-                    self.report("Measure up to 32 folders at once.".into());
+            Pane::Windows => {
+                if self.windows.roots.len() > MAX_MEASURE_ROOTS {
+                    self.report("Measure up to 32 selection roots at a time.".into());
                     return;
                 }
-                let paths = selection
-                    .into_iter()
-                    .map(|index| {
-                        let entry = &self.restore.nodes[index].entry;
-                        (entry.path.clone(), entry.bytes)
-                    })
-                    .collect();
-                self.restore.measurement_pending = self.send(Request::MeasureLocal {
-                    location: self.local_location,
-                    revision: self.restore.revision,
-                    paths,
+                let paths = selected_paths(&self.windows);
+                let queued = self.send_local(LocalRequest::Measure {
+                    epoch: self.windows_epoch.load(Ordering::Relaxed), revision: self.windows.revision, paths,
                 });
-            }
-            Panel::Destination => {}
-        }
-    }
-
-    fn device_header(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(&self.adb_status).color(MUTED));
-            if ui
-                .add_enabled(
-                    !self.refresh_pending && !self.probe_pending,
-                    egui::Button::new("Refresh devices"),
-                )
-                .clicked()
-            {
-                self.refresh();
-            }
-            if self.watching {
-                ui.label(RichText::new("Live").color(GOOD));
-            }
-        });
-
-        let mut selected = self.selected.clone();
-        ui.horizontal(|ui| {
-            ui.label("Device");
-            egui::ComboBox::from_id_salt("device")
-                .width(350.0)
-                .selected_text(
-                    self.device()
-                        .map_or_else(|| "No device".into(), device_name),
-                )
-                .show_ui(ui, |ui| {
-                    for device in &self.devices {
-                        ui.selectable_value(
-                            &mut selected,
-                            Some(device.serial.clone()),
-                            device_name(device),
-                        );
-                    }
-                });
-        });
-        if selected != self.selected {
-            self.selected = selected;
-            self.probe_selected();
-        }
-        if let Some(device) = self.device() {
-            let status = format!("{} · {}", device.state.label(), device.connection);
-            let color = if device.state == DeviceState::Authorized {
-                GOOD
-            } else {
-                AMBER
-            };
-            ui.label(RichText::new(status).color(color));
-            match device.state {
-                DeviceState::Unauthorized => {
-                    ui.label("Unlock the device and accept the USB debugging prompt.");
-                }
-                DeviceState::Offline => {
-                    ui.label("Reconnect the device or refresh ADB.");
-                }
-                DeviceState::Disconnected => {
-                    ui.label("Reconnect the selected device to resume browsing.");
-                }
-                _ => {}
-            }
-        }
-        if self.probe_pending {
-            ui.label("Checking Android, storage access and root. Watch the device for an authorization prompt.");
-        }
-        if let Some(capabilities) = &self.capabilities {
-            let root = capabilities.root.label();
-            let model = &capabilities.model;
-            let android = &capabilities.android;
-            let shared = capabilities.shared;
-            let private = capabilities.private;
-            let tar = capabilities.tar;
-            let browse = capabilities.browse;
-            ui.label(format!(
-                "{} · Android {} · Root {}",
-                display_text(model),
-                display_text(android),
-                root
-            ));
-            ui.label(
-                RichText::new(format!(
-                    "Shared storage {} · Root storage {} · Native TAR {}",
-                    if shared { "readable" } else { "unavailable" },
-                    if private { "readable" } else { "unavailable" },
-                    if tar { "available" } else { "unavailable" },
-                ))
-                .color(MUTED),
-            );
-            if matches!(capabilities.root, Root::Denied | Root::TimedOut) {
-                ui.label(RichText::new("Root access can be approved on the device and checked after restarting Fenrir.").color(MUTED));
-            }
-            if !browse {
-                ui.label(
-                    RichText::new("This device does not support the folder listing command.")
-                        .color(AMBER),
-                );
+                self.windows.measurement_pending = queued;
             }
         }
     }
 
-    fn storage_picker(&mut self, ui: &mut egui::Ui) {
-        let Some(capabilities) = &self.capabilities else {
-            return;
-        };
-        let mut use_root = self.use_root;
-        ui.horizontal(|ui| {
-            ui.add_enabled_ui(capabilities.shared, |ui| {
-                ui.selectable_value(&mut use_root, false, "Shared storage");
-            });
-            ui.add_enabled_ui(capabilities.private, |ui| {
-                ui.selectable_value(&mut use_root, true, "Root storage");
-            });
-        });
-        if self.use_root != use_root {
-            self.use_root = use_root;
-            self.reset_remote();
-        }
-    }
-
-    fn backup_view(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
-        self.device_header(ui);
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.label("Windows destination");
-            if ui
-                .add_enabled(!self.picker_pending, egui::Button::new("Choose folder…"))
-                .clicked()
-            {
-                self.pick(Panel::Backup, frame, ui.ctx());
-            }
-            if let Some(path) = &self.backup_to {
-                ui.add(egui::Label::new(path.display().to_string()).truncate());
-            }
-        });
-        self.storage_picker(ui);
-        self.remote_rows(ui, Panel::Backup, (ui.available_height() - 54.0).max(90.0));
-        ui.separator();
-        let can_measure = self.capabilities.as_ref().is_some_and(|caps| caps.sizes);
-        if selection_bar(ui, &self.backup, can_measure, true) {
-            self.measure(Panel::Backup);
-        }
-        disabled_transfer(ui, "Start Backup");
-    }
-
-    fn restore_view(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
-        self.device_header(ui);
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.label("Windows backup");
-            if ui
-                .add_enabled(!self.picker_pending, egui::Button::new("Choose folder…"))
-                .clicked()
-            {
-                self.pick(Panel::Restore, frame, ui.ctx());
-            }
-            if let Some(path) = &self.restore_from {
-                ui.add(egui::Label::new(path.display().to_string()).truncate());
-            }
-        });
-        let height = (ui.available_height() * 0.34).max(82.0);
-        let actions = draw_tree(
-            ui,
-            "restore-local",
-            &self.restore,
-            false,
-            height,
-            "Choose a backup directory to browse.",
-        );
-        for action in actions {
-            match action {
-                TreeAction::Expand(index) => {
-                    if self.restore.expand(index) {
-                        self.load_local(index);
-                    }
-                }
-                TreeAction::Select(index, checked) => self.restore.select(index, checked),
-                TreeAction::Choose(_) => {}
-            }
-        }
-        ui.separator();
-        ui.label(format!(
-            "Android destination  {}",
-            self.restore_to
-                .as_deref()
-                .map_or_else(|| "Choose below".into(), display_text)
-        ));
-        ui.collapsing("Choose Android destination", |ui| {
-            self.storage_picker(ui);
-            self.remote_rows(ui, Panel::Destination, 125.0);
-        });
-        ui.separator();
-        if selection_bar(ui, &self.restore, true, false) {
-            self.measure(Panel::Restore);
-        }
-        disabled_transfer(ui, "Start Restore");
-    }
-
-    fn remote_rows(&mut self, ui: &mut egui::Ui, panel: Panel, height: f32) {
-        let destination = panel == Panel::Destination;
-        let id = if destination {
-            "destination-tree"
+    fn open_history(&mut self) {
+        self.show_history = true;
+        self.records.clear();
+        self.history_path = self.windows.nodes.get(self.windows.current)
+            .map(|node| node.entry.path.clone()).filter(|path| !path.as_os_str().is_empty());
+        if let Some(path) = &self.history_path {
+            self.history_notice = "Checking this directory for legacy backup records…".into();
+            self.send_local(LocalRequest::History(path.clone()));
         } else {
-            "backup-tree"
-        };
-        let actions = draw_tree(
-            ui,
-            id,
-            self.remote_tree(panel),
-            destination,
-            height,
-            "Select an authorized device with readable storage.",
-        );
-        for action in actions {
-            match action {
-                TreeAction::Expand(index) => {
-                    if self.remote_tree(panel).expand(index) {
-                        self.load_remote(panel, index);
-                    }
-                }
-                TreeAction::Select(index, checked) => {
-                    self.remote_tree(panel).select(index, checked)
-                }
-                TreeAction::Choose(index) => {
-                    self.restore_to = Some(self.remote_tree(panel).nodes[index].entry.path.clone())
-                }
+            self.history_notice = "Browse to a Windows backup folder to see its history.".into();
+        }
+    }
+
+    fn perform(&mut self, pane: Pane, action: TreeAction) {
+        match pane {
+            Pane::Android => {
+                if let Some(index) = apply_action(&mut self.android, action) { self.load_android(index); }
+            }
+            Pane::Windows => {
+                if let Some(index) = apply_action(&mut self.windows, action) { self.load_windows(index); }
             }
         }
     }
 
-    fn history_view(&self, ui: &mut egui::Ui) {
-        ui.label(RichText::new(&self.history_notice).color(MUTED));
-        if !self.records.is_empty() {
-            egui::Grid::new("history-head")
-                .min_col_width(145.0)
-                .show(ui, |ui| {
-                    ui.strong("Backup folder");
-                    ui.strong("Transfer state");
-                    ui.strong("Verification");
-                    ui.end_row();
-                });
-            egui::ScrollArea::vertical()
-                .id_salt("legacy-history")
-                .max_height(230.0)
-                .show_rows(ui, 26.0, self.records.len(), |ui, rows| {
-                    for index in rows {
-                        let record = &self.records[index];
-                        ui.columns(3, |cols| {
-                            cols[0]
-                                .add(egui::Label::new(display_text(&record.name)).truncate())
-                                .on_hover_text(record.detail);
-                            cols[1].label(record.state.label());
-                            cols[2]
-                                .add(egui::Label::new(record.verification).truncate())
-                                .on_hover_text(record.detail);
-                        });
-                    }
-                });
-        }
-        ui.separator();
-        ui.strong("Session log");
-        egui::ScrollArea::vertical()
-            .id_salt("session-log")
-            .show(ui, |ui| {
-                if self.diagnostics.is_empty() {
-                    ui.label("No events yet.");
-                }
-                for line in &self.diagnostics {
-                    ui.label(line);
-                }
-            });
-    }
-}
-
-impl eframe::App for Fenrir {
-    fn update(&mut self, context: &egui::Context, frame: &mut eframe::Frame) {
-        self.consume();
-        egui::TopBottomPanel::top("navigation").show(context, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("Fenrir Storage");
-                ui.separator();
-                ui.selectable_value(&mut self.tab, Tab::Backup, "Backup");
-                ui.selectable_value(&mut self.tab, Tab::Restore, "Restore");
-                ui.selectable_value(&mut self.tab, Tab::History, "History");
-            });
-        });
-        if let Some(notice) = &self.notice {
-            let mut dismiss = false;
-            egui::TopBottomPanel::bottom("notice").show(context, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(notice).color(AMBER));
-                    dismiss = ui.small_button("Dismiss").clicked();
-                });
-            });
-            if dismiss {
-                self.notice = None;
+    fn navigate(&mut self, pane: Pane, action: Navigation) {
+        match pane {
+            Pane::Android => {
+                apply_navigation(&mut self.android, action);
+                self.load_android(self.android.current);
+            }
+            Pane::Windows => {
+                apply_navigation(&mut self.windows, action);
+                self.load_windows(self.windows.current);
             }
         }
-        egui::CentralPanel::default().show(context, |ui| match self.tab {
-            Tab::Backup => self.backup_view(ui, frame),
-            Tab::Restore => self.restore_view(ui, frame),
-            Tab::History => self.history_view(ui),
-        });
+    }
+
+    fn android_empty(&self) -> (&'static str, &'static str) {
+        if self.probe_pending || self.refresh_pending {
+            return ("Checking Android storage", "Waiting for ADB and checking storage access.");
+        }
+        match self.device().map(|device| &device.state) {
+            Some(DeviceState::Unauthorized) => ("Authorize USB debugging", "Unlock the phone and approve this computer in the Android prompt."),
+            Some(DeviceState::Offline) => ("Android device is offline", "Reconnect the USB cable or wireless session, then refresh."),
+            Some(DeviceState::Disconnected) => ("Android device disconnected", "Reconnect the selected device to continue browsing."),
+            Some(DeviceState::Authorized) => ("Android storage unavailable", "Check the storage permissions in Device details, then refresh."),
+            Some(DeviceState::Other(_)) => ("Android storage unavailable", "Check the selected device and refresh the connection."),
+            None => ("Connect your Android device", "Enable USB debugging and authorize this computer on your phone."),
+        }
     }
 }
 
-enum TreeAction {
-    Expand(usize),
-    Select(usize, bool),
-    Choose(usize),
+trait ListingPath: Clone + Eq + std::hash::Hash {
+    fn tree(app: &mut Fenrir) -> &mut Tree<Self>;
+}
+impl ListingPath for String {
+    fn tree(app: &mut Fenrir) -> &mut Tree<Self> { &mut app.android }
+}
+impl ListingPath for PathBuf {
+    fn tree(app: &mut Fenrir) -> &mut Tree<Self> { &mut app.windows }
 }
 
-fn draw_tree<K>(
-    ui: &mut egui::Ui,
-    id: &str,
-    tree: &Tree<K>,
-    single_destination: bool,
-    height: f32,
-    empty: &str,
-) -> Vec<TreeAction> {
-    let mut actions = Vec::new();
-    if tree.visible.is_empty() {
-        ui.label(RichText::new(empty).color(MUTED));
-        return actions;
+impl Pane {
+    fn label(self) -> &'static str {
+        match self { Self::Android => "Android", Self::Windows => "Windows" }
     }
-    egui::ScrollArea::vertical()
-        .id_salt(id)
-        .max_height(height)
-        .show_rows(ui, 23.0, tree.visible.len(), |ui, range| {
-            for row in range {
-                let (index, depth) = tree.visible[row];
-                let node = &tree.nodes[index];
-                ui.push_id(index, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.add_space(depth.min(12) as f32 * 17.0);
-                        if node.entry.expandable {
-                            if ui.small_button(if node.open { "▾" } else { "▸" }).clicked() {
-                                actions.push(TreeAction::Expand(index));
-                            }
-                        } else {
-                            ui.add_space(20.0);
-                        }
-                        if single_destination {
-                            if ui.small_button("Choose").clicked() {
-                                actions.push(TreeAction::Choose(index));
-                            }
-                        } else {
-                            let mut checked = tree.selected.contains(&index);
-                            if ui.checkbox(&mut checked, "").changed() {
-                                actions.push(TreeAction::Select(index, checked));
-                            }
-                        }
-                        if node.loading {
-                            ui.label(RichText::new("Loading…").color(MUTED));
-                        } else if let Some(error) = &node.error {
-                            ui.label(RichText::new("Unavailable").color(AMBER))
-                                .on_hover_text(error);
-                        } else if let Some(bytes) = node.entry.bytes {
-                            ui.label(RichText::new(byte_label(bytes)).color(MUTED));
-                        } else if node.open && node.children.as_ref().is_some_and(Vec::is_empty) {
-                            ui.label(RichText::new("Empty").color(MUTED));
-                        }
-                        let label = display_text(&node.entry.label);
-                        ui.add(egui::Label::new(&label).truncate())
-                            .on_hover_text(label);
-                    });
-                });
-            }
-        });
-    actions
 }
 
-fn selection_bar<K>(ui: &mut egui::Ui, tree: &Tree<K>, can_measure: bool, estimated: bool) -> bool {
-    let mut measure = false;
-    ui.horizontal(|ui| {
-        ui.label(format!("{} selected", tree.selected.len()));
-        let size = if tree.measurement_pending {
-            "Measuring…".into()
-        } else if let Some(bytes) = tree.total {
-            format!("{}{}", if estimated { "≈ " } else { "" }, byte_label(bytes))
-        } else if tree.selected.is_empty() {
-            "0 B".into()
-        } else {
-            "Size not measured".into()
-        };
-        ui.label(RichText::new(size).color(MUTED));
-        measure = ui
-            .add_enabled(
-                can_measure && !tree.selected.is_empty() && !tree.measurement_pending,
-                egui::Button::new("Measure selection"),
-            )
-            .clicked();
-    });
-    measure
+fn apply_action<K: Clone + Eq + std::hash::Hash>(tree: &mut Tree<K>, action: TreeAction) -> Option<usize> {
+    match action {
+        TreeAction::Expand(index) => return tree.expand(index).then_some(index),
+        TreeAction::Select(index) => tree.select(index, tree.check(index) != crate::browser::Check::On),
+        TreeAction::Open(index) => {
+            tree.navigate(index);
+            return Some(index);
+        }
+        TreeAction::Focus(index, scroll) => {
+            tree.cursor = Some(index);
+            tree.scroll_to_cursor = scroll;
+        }
+        TreeAction::SelectAll => tree.select_all(),
+        TreeAction::Clear => tree.clear(),
+        TreeAction::Retry => return Some(tree.current),
+        TreeAction::Back => return tree.back().then_some(tree.current),
+        TreeAction::Parent => {
+            apply_navigation(tree, Navigation::Parent);
+            return Some(tree.current);
+        }
+    }
+    None
+}
+
+fn apply_navigation<K: Clone + Eq + std::hash::Hash>(tree: &mut Tree<K>, action: Navigation) {
+    match action {
+        Navigation::Back => { tree.back(); }
+        Navigation::Parent => {
+            if let Some(parent) = tree.nodes.get(tree.current).and_then(|node| node.parent) { tree.navigate(parent); }
+        }
+        Navigation::Go(index) => tree.navigate(index),
+    }
+}
+
+fn selected_paths<K: Clone>(tree: &Tree<K>) -> Vec<(K, Option<u64>)> {
+    tree.roots.iter().map(|&index| {
+        let entry = &tree.nodes[index].entry;
+        (entry.path.clone(), entry.bytes)
+    }).collect()
 }
 
 fn set_size<K>(tree: &mut Tree<K>, revision: u64, result: &Result<u64, String>) -> bool {
-    if tree.revision != revision {
-        return false;
-    }
+    if tree.revision != revision { return false; }
     tree.measurement_pending = false;
     tree.total = result.as_ref().ok().copied();
     true
 }
 
-fn disabled_transfer(ui: &mut egui::Ui, label: &str) {
-    ui.horizontal(|ui| {
-        ui.add_enabled(
-            false,
-            egui::Button::new(RichText::new(label).strong()).min_size(egui::vec2(140.0, 29.0)),
-        );
-        ui.label(RichText::new("Transfer engine pending").color(MUTED));
-    });
-}
-
-fn device_name(device: &Device) -> String {
-    format!(
-        "{} · {}",
-        display_text(&device.model),
-        display_text(&device.serial)
-    )
-}
-
-fn display_text(text: &str) -> String {
-    text.chars()
-        .map(|ch| if ch.is_control() { '�' } else { ch })
-        .take(360)
-        .collect()
-}
-
-fn byte_label(bytes: u64) -> String {
-    const MIB: u64 = 1024 * 1024;
-    if bytes >= 1024 * MIB {
-        format!("{:.2} GiB", bytes as f64 / (1024 * MIB) as f64)
-    } else if bytes >= MIB {
-        format!("{:.2} MiB", bytes as f64 / MIB as f64)
-    } else if bytes >= 1024 {
-        format!("{:.1} KiB", bytes as f64 / 1024.0)
-    } else {
-        format!("{bytes} B")
+impl eframe::App for Fenrir {
+    fn update(&mut self, context: &egui::Context, frame: &mut eframe::Frame) {
+        self.consume();
+        self.show(context, frame);
     }
 }
 
@@ -884,9 +470,8 @@ pub fn run() -> eframe::Result {
     eframe::run_native(
         "Fenrir Storage",
         eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default()
-                .with_inner_size([850.0, 690.0])
-                .with_min_inner_size([650.0, 530.0]),
+            viewport: egui::ViewportBuilder::default().with_inner_size([1160.0, 740.0])
+                .with_min_inner_size([740.0, 460.0]),
             ..Default::default()
         },
         Box::new(|creation| Ok(Box::new(Fenrir::new(&creation.egui_ctx)))),
