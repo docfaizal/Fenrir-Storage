@@ -248,7 +248,7 @@ jobs:
             "$SOURCE_SHA" "$actual_sha" "$SOURCE_RUN" "$GITHUB_SHA" > build.txt
           sha256sum "$filename" > SHA256SUMS.txt
       - name: Upload signed release APK
-        uses: actions/upload-artifact@cf430e030ddbb5e0aacec4b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Fenrir-Doctor-Android-release-signed-${{ steps.source.outputs.sha }}
           path: ${{ runner.temp }}/signed-apk/
