@@ -104,7 +104,7 @@ jobs:
             variant=Debug
           fi
           ./gradlew --build-cache --no-configuration-cache --console=plain --profile \
-            "assemble$variant" "test${variant}UnitTest" "lint$variant" --write-locks
+            "assemble$variant" "test${variant}UnitTest" "lint$variant"
       - name: Validate and stage APK
         run: |
           signer="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS/apksigner"
@@ -143,7 +143,6 @@ jobs:
         with:
           name: Build-Test-Reports-Android-${{ github.sha }}
           path: |
-            android/gradle.lockfile
             android/build/test-results/
             android/build/reports/
           if-no-files-found: warn
