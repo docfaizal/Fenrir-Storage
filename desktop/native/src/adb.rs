@@ -513,7 +513,9 @@ pub fn friendly_model<'a>(model: &'a str, market: Option<&'a str>) -> &'a str {
 }
 
 fn usb_devpath(path: &str) -> bool {
-    path.starts_with("usb:") || path.to_ascii_lowercase().starts_with(r"\\?\usb#")
+    path.starts_with("usb:")
+        || path.starts_with("/dev/bus/usb/")
+        || path.to_ascii_lowercase().starts_with(r"\\?\usb#")
 }
 
 fn folder_command(path: &str, root: bool) -> String {

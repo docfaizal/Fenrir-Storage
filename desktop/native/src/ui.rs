@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread;
+use std::time::Instant;
 
 use eframe::egui;
 
@@ -37,7 +38,6 @@ struct Fenrir {
     available: HashMap<usize, u64>,
     first_drive: bool,
     split: f32,
-    active: Pane,
     android_hidden: bool,
     windows_hidden: bool,
     show_history: bool,
@@ -90,7 +90,6 @@ impl Fenrir {
             available: HashMap::new(),
             first_drive: true,
             split: 0.5,
-            active: Pane::Windows,
             android_hidden: false,
             windows_hidden: false,
             show_history: false,
@@ -343,9 +342,14 @@ impl Fenrir {
             available,
         } = listing;
         let milliseconds = elapsed.as_millis() as u64;
+        let duration = K::tree(self)
+            .nodes
+            .get(index)
+            .and_then(|node| node.queued_at)
+            .map_or(milliseconds, |queued| queued.elapsed().as_millis() as u64);
         match &entries {
             Ok(entries) => self.log(format!(
-                "{}: {} entries listed in {milliseconds} ms.",
+                "{}: {} entries in {duration} ms ({milliseconds} ms in the directory worker).",
                 pane.label(),
                 entries.len()
             )),
@@ -377,7 +381,9 @@ impl Fenrir {
             path: self.android.nodes[index].entry.path.clone(),
             root: self.use_root,
         });
-        self.android.nodes[index].loading = queued;
+        let node = &mut self.android.nodes[index];
+        node.loading = queued;
+        node.queued_at = queued.then(Instant::now);
     }
 
     fn load_windows(&mut self, index: usize) {
@@ -395,7 +401,9 @@ impl Fenrir {
             }
         };
         let queued = self.send_local(request);
-        self.windows.nodes[index].loading = queued;
+        let node = &mut self.windows.nodes[index];
+        node.loading = queued;
+        node.queued_at = queued.then(Instant::now);
     }
 
     fn open_windows(&mut self, path: &Path) {

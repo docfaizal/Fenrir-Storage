@@ -300,18 +300,8 @@ impl Fenrir {
             self.navigate(Pane::Android, action);
         }
         let (heading, message) = self.android_empty();
-        let pane = show_entries(
-            ui,
-            rect.bottom(),
-            &mut self.android,
-            self.active == Pane::Android,
-            heading,
-            message,
-        );
-        if pane.activated {
-            self.active = Pane::Android;
-        }
-        for action in pane.actions {
+        let actions = show_entries(ui, rect.bottom(), &mut self.android, heading, message);
+        for action in actions {
             self.perform(Pane::Android, action);
         }
         let enabled = self.capabilities.as_ref().is_some_and(|caps| caps.sizes);
@@ -354,18 +344,14 @@ impl Fenrir {
         if let Some(action) = breadcrumbs(ui, &self.windows, "This PC") {
             self.navigate(Pane::Windows, action);
         }
-        let pane = show_entries(
+        let actions = show_entries(
             ui,
             rect.bottom(),
             &mut self.windows,
-            self.active == Pane::Windows,
             "No Windows folders to display",
             "Choose a drive or another folder above.",
         );
-        if pane.activated {
-            self.active = Pane::Windows;
-        }
-        for action in pane.actions {
+        for action in actions {
             self.perform(Pane::Windows, action);
         }
         let space = self.available.get(&self.windows.current).copied();
@@ -533,7 +519,11 @@ fn pane_ui(ui: &mut Ui, rect: Rect, id: &str) -> Ui {
     child
 }
 
-fn breadcrumbs<K: Clone + Eq + std::hash::Hash>(ui: &mut Ui, tree: &Tree<K>, placeholder: &str) -> Option<Navigation> {
+fn breadcrumbs<K: Clone + Eq + std::hash::Hash>(
+    ui: &mut Ui,
+    tree: &Tree<K>,
+    placeholder: &str,
+) -> Option<Navigation> {
     let mut navigation = None;
     ui.horizontal(|ui| {
         if action(
@@ -616,27 +606,18 @@ fn breadcrumbs<K: Clone + Eq + std::hash::Hash>(ui: &mut Ui, tree: &Tree<K>, pla
     navigation
 }
 
-struct EntriesResponse {
-    actions: Vec<TreeAction>,
-    activated: bool,
-}
-
 fn show_entries<K: Clone + Eq + std::hash::Hash>(
     ui: &mut Ui,
     bottom: f32,
     tree: &mut Tree<K>,
-    active: bool,
     heading: &str,
     empty: &str,
-) -> EntriesResponse {
-    let mut result = EntriesResponse {
-        actions: Vec::new(),
-        activated: false,
-    };
+) -> Vec<TreeAction> {
+    let mut actions = Vec::new();
     let focus_id = ui.id().with("keyboard");
-    let keyboard = active && ui.memory(|memory| memory.has_focus(focus_id));
+    let keyboard = ui.memory(|memory| memory.has_focus(focus_id));
     if keyboard && let Some(action) = keyboard_action(ui, tree) {
-        result.actions.push(action);
+        actions.push(action);
     }
     ui.add_space(2.0);
     let width = ui.available_width();
@@ -708,11 +689,11 @@ fn show_entries<K: Clone + Eq + std::hash::Hash>(
                     )
                     .clicked()
                 {
-                    result.actions.push(TreeAction::Retry);
+                    actions.push(TreeAction::Retry);
                 }
             });
         });
-        return result;
+        return actions;
     }
 
     let scroll_id = ui.id().with(("scroll-y", tree.current));
@@ -750,15 +731,14 @@ fn show_entries<K: Clone + Eq + std::hash::Hash>(
                     let action = entry_row(ui, index, depth, tree);
                     if let Some(action) = action {
                         ui.memory_mut(|memory| memory.request_focus(focus_id));
-                        result.actions.push(action);
-                        result.activated = true;
+                        actions.push(action);
                     }
                 }
             })
         })
         .inner;
     ui.data_mut(|data| data.insert_temp(scroll_id, output.state.offset.y));
-    result
+    actions
 }
 
 fn keyboard_action<K: Clone + Eq + std::hash::Hash>(
@@ -873,6 +853,8 @@ fn entry_row<K: Clone + Eq + std::hash::Hash>(
     let label = display_text(&node.entry.label);
     let status = if let Some(error) = &node.error {
         format!("\n{error}")
+    } else if node.open && node.children.as_ref().is_some_and(Vec::is_empty) {
+        "\nThis folder is empty.".into()
     } else if let Some(ms) = node.listing_ms {
         format!("\nLast listing: {ms} ms. Reopening uses the session cache.")
     } else {
@@ -1213,36 +1195,49 @@ mod tests {
         let mut right = Tree::default();
         for tree in [&mut left, &mut right] {
             tree.reset(Some(Entry::folder("root".to_owned(), "Root".into())));
-            let entries = (0..90).map(|index| {
-                let name = format!("Folder {index:02}");
-                Entry::folder(name.clone(), name)
-            }).collect();
+            let entries = (0..90)
+                .map(|index| {
+                    let name = format!("Folder {index:02}");
+                    Entry::folder(name.clone(), name)
+                })
+                .collect();
             tree.set_children(0, Ok(entries), 1);
         }
         let paint = |events, left: &mut Tree<String>, right: &mut Tree<String>| {
             let mut offsets = (0.0_f32, 0.0_f32);
-            let output = context.run(egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 620.0))),
-                events,
-                ..Default::default()
-            }, |context| {
-                egui::CentralPanel::default().show(context, |ui| {
-                    let (first, _, second) = split_rects(ui.available_rect_before_wrap(), 0.5);
-                    let mut android = pane_ui(ui, first, "android-fixture");
-                    let mut windows = pane_ui(ui, second, "windows-fixture");
-                    show_entries(&mut android, first.bottom(), left, false, "Android", "");
-                    show_entries(&mut windows, second.bottom(), right, false, "Windows", "");
-                    offsets.0 = context.data(|data| data.get_temp(android.id().with(("scroll-y", 0_usize)))).unwrap();
-                    offsets.1 = context.data(|data| data.get_temp(windows.id().with(("scroll-y", 0_usize)))).unwrap();
-                });
-            });
+            let output = context.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 620.0))),
+                    events,
+                    ..Default::default()
+                },
+                |context| {
+                    egui::CentralPanel::default().show(context, |ui| {
+                        let (first, _, second) = split_rects(ui.available_rect_before_wrap(), 0.5);
+                        let mut android = pane_ui(ui, first, "android-fixture");
+                        let mut windows = pane_ui(ui, second, "windows-fixture");
+                        show_entries(&mut android, first.bottom(), left, "Android", "");
+                        show_entries(&mut windows, second.bottom(), right, "Windows", "");
+                        offsets.0 = context
+                            .data(|data| data.get_temp(android.id().with(("scroll-y", 0_usize))))
+                            .unwrap();
+                        offsets.1 = context
+                            .data(|data| data.get_temp(windows.id().with(("scroll-y", 0_usize))))
+                            .unwrap();
+                    });
+                },
+            );
             assert!(!output.shapes.is_empty());
             offsets
         };
         assert_eq!(paint(Vec::new(), &mut left, &mut right), (0.0, 0.0));
         let wheel = vec![
             egui::Event::PointerMoved(pos2(100.0, 175.0)),
-            egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -260.0), modifiers: Modifiers::NONE },
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -260.0),
+                modifiers: Modifiers::NONE,
+            },
         ];
         let _ = paint(wheel, &mut left, &mut right);
         let (android_offset, windows_offset) = paint(Vec::new(), &mut left, &mut right);

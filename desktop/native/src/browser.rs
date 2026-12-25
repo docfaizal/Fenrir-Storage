@@ -42,6 +42,7 @@ pub struct Node<K> {
     pub loading: bool,
     pub error: Option<String>,
     pub listing_ms: Option<u64>,
+    pub queued_at: Option<Instant>,
 }
 
 impl<K> Node<K> {
@@ -54,6 +55,7 @@ impl<K> Node<K> {
             loading: false,
             error: None,
             listing_ms: None,
+            queued_at: None,
         }
     }
 }
@@ -143,6 +145,7 @@ impl<K: Clone + Eq + std::hash::Hash> Tree<K> {
         };
         node.loading = false;
         node.listing_ms = Some(listing_ms);
+        node.queued_at = None;
         if node.children.is_some() {
             return;
         }
@@ -178,7 +181,9 @@ impl<K: Clone + Eq + std::hash::Hash> Tree<K> {
         self.nodes[parent].children = Some(children);
         self.nodes[parent].error = None;
         self.rebuild_rows();
-        if self.coverage_incomplete { self.selection_changed(); }
+        if self.coverage_incomplete {
+            self.selection_changed();
+        }
     }
 
     pub fn needs_listing(&self, index: usize) -> bool {
@@ -362,8 +367,9 @@ impl<K: Clone + Eq + std::hash::Hash> Tree<K> {
                         // A folder chosen by the native picker can establish ancestry before
                         // the intermediate directories have been listed.
                         self.coverage_incomplete |= self.effective(Some(node));
-                        pending.extend(self.nodes.iter().enumerate()
-                            .filter_map(|(index, child)| (child.parent == Some(node)).then_some(index)));
+                        pending.extend(self.nodes.iter().enumerate().filter_map(
+                            |(index, child)| (child.parent == Some(node)).then_some(index),
+                        ));
                     }
                 }
                 Check::On => roots.push(node),
@@ -382,9 +388,11 @@ impl<K: Clone + Eq + std::hash::Hash> Tree<K> {
 pub fn local_entries(path: &Path) -> io::Result<Vec<Entry<PathBuf>>> {
     let mut entries = Vec::new();
     for entry in fs::read_dir(path)? {
-        let entry = entry?;
+        let Ok(entry) = entry else { continue };
         let path = entry.path();
-        let metadata = fs::symlink_metadata(&path)?;
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
         if is_link(&metadata) || !(metadata.is_dir() || metadata.is_file()) {
             continue;
         }
