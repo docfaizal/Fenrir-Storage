@@ -232,19 +232,7 @@ impl Fenrir {
 
     fn browsers(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
         let rect = ui.available_rect_before_wrap();
-        let (_, divider, _) = split_rects(rect, self.split);
-        let drag = ui
-            .interact(divider, ui.id().with("divider"), Sense::click_and_drag())
-            .on_hover_cursor(CursorIcon::ResizeHorizontal)
-            .on_hover_text("Drag to resize the panes. Double-click to restore equal widths.");
-        if drag.double_clicked() {
-            self.split = 0.5;
-        }
-        if drag.dragged()
-            && let Some(pointer) = drag.interact_pointer_pos()
-        {
-            self.split = ((pointer.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
-        }
+        let drag = resize_divider(ui, rect, &mut self.split);
         let (left, divider, right) = split_rects(rect, self.split);
         let painter = ui.painter();
         painter.rect_filled(divider, 0, BACKGROUND);
@@ -494,6 +482,21 @@ fn action(ui: &mut Ui, label: &str, enabled: bool, help: &str, disabled: &str) -
     ui.add_enabled(enabled, egui::Button::new(label))
         .on_hover_text(help)
         .on_disabled_hover_text(disabled)
+}
+
+fn resize_divider(ui: &mut Ui, rect: Rect, split: &mut f32) -> Response {
+    let (_, divider, _) = split_rects(rect, *split);
+    let drag = ui
+        .interact(divider, ui.id().with("divider"), Sense::drag())
+        .on_hover_cursor(CursorIcon::ResizeHorizontal)
+        .on_hover_text("Drag the divider to change the width of both panes.");
+    if (drag.dragged() || drag.drag_stopped())
+        && let Some(pointer) = ui.input(|input| input.pointer.latest_pos())
+    {
+        *split = ((pointer.x - rect.left() - 5.0) / (rect.width() - 10.0).max(1.0))
+            .clamp(0.0, 1.0);
+    }
+    drag
 }
 
 fn split_rects(rect: Rect, split: f32) -> (Rect, Rect, Rect) {
@@ -1176,6 +1179,49 @@ mod tests {
                 assert!(left.width() >= 299.0 && right.width() >= 299.0);
             }
         }
+    }
+
+    #[test]
+    fn divider_drag_changes_both_pane_widths() {
+        let context = Context::default();
+        let mut split = 0.5;
+        let run = |events, split: &mut f32| {
+            let _ = context.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 620.0))),
+                    events,
+                    ..Default::default()
+                },
+                |context| {
+                    egui::CentralPanel::default().show(context, |ui| {
+                        resize_divider(ui, ui.available_rect_before_wrap(), split);
+                    });
+                },
+            );
+        };
+        let start = pos2(550.0, 270.0);
+        let end = pos2(418.0, 270.0);
+        run(vec![egui::Event::PointerMoved(start)], &mut split);
+        run(
+            vec![egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+            &mut split,
+        );
+        run(vec![egui::Event::PointerMoved(end)], &mut split);
+        run(
+            vec![egui::Event::PointerButton {
+                pos: end,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+            &mut split,
+        );
+        assert!((0.33..0.42).contains(&split));
     }
 
     #[test]
