@@ -1,9 +1,10 @@
 
 use std::collections::HashMap;
 use std::env;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -207,8 +208,10 @@ impl Adb {
 
     pub fn folders(&self, serial: &str, path: &str, root: bool) -> io::Result<Vec<String>> {
         let command = folder_command(path, root);
-        let bytes = checked(self.shell(serial, &command, REQUEST_TIMEOUT)?)?;
-        parse_folders(&bytes)
+        // exec-out preserves NUL separators and literal LF characters in Windows pipes.
+        // It does not preserve the remote exit code, so success requires the final marker.
+        let output = checked(capture(self.command(&["-s", serial, "exec-out", &command]), REQUEST_TIMEOUT)?)?;
+        parse_folder_response(&output)
     }
 
     pub fn folder_size(&self, serial: &str, path: &str, root: bool, time: Duration) -> io::Result<u64> {
@@ -226,9 +229,9 @@ impl Adb {
         &self,
         publish: impl Fn(Option<Vec<Device>>) + Send + 'static,
     ) -> io::Result<Tracker> {
-        let mut child = self.command(&["track-devices", "-l"])
-            .stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
-        let mut reader = child.stdout.take().expect("piped stdout");
+        // Join the existing loopback ADB server without keeping a second adb.exe running.
+        let mut reader = connect_tracker(SocketAddr::from(([127, 0, 0, 1], 5037)))?;
+        let socket = reader.try_clone()?;
         let live = Arc::new(AtomicBool::new(true));
         let reader_live = live.clone();
         let thread = thread::spawn(move || {
@@ -242,12 +245,12 @@ impl Adb {
                 publish(None);
             }
         });
-        Ok(Tracker { child, live, thread: Some(thread) })
+        Ok(Tracker { socket, live, thread: Some(thread) })
     }
 }
 
 pub struct Tracker {
-    child: Child,
+    socket: TcpStream,
     live: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -255,12 +258,28 @@ pub struct Tracker {
 impl Drop for Tracker {
     fn drop(&mut self) {
         self.live.store(false, Ordering::Release);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = self.socket.shutdown(Shutdown::Both);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
     }
+}
+
+fn connect_tracker(address: SocketAddr) -> io::Result<TcpStream> {
+    const SERVICE: &[u8] = b"host:track-devices-l";
+    let timeout = Duration::from_secs(2);
+    let mut stream = TcpStream::connect_timeout(&address, timeout)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    write!(stream, "{:04x}", SERVICE.len())?;
+    stream.write_all(SERVICE)?;
+    let mut status = [0; 4];
+    stream.read_exact(&mut status)?;
+    if &status != b"OKAY" {
+        return Err(io::Error::other("The local ADB server did not accept live device tracking."));
+    }
+    stream.set_read_timeout(None)?;
+    Ok(stream)
 }
 
 fn read_snapshot(input: &mut impl Read) -> io::Result<Vec<Device>> {
@@ -377,7 +396,14 @@ fn as_user(command: &str, root: bool) -> String {
 }
 
 fn folder_command(path: &str, root: bool) -> String {
-    as_user(&format!("cd {} && find . -mindepth 1 -maxdepth 1 -type d -print0", quote(path)), root)
+    let listing = format!("cd {} && find . -mindepth 1 -maxdepth 1 -type d -print0", quote(path));
+    format!("{} && printf 'FENRIR-END\\000'", as_user(&listing, root))
+}
+
+fn parse_folder_response(bytes: &[u8]) -> io::Result<Vec<String>> {
+    let records = bytes.strip_suffix(b"FENRIR-END\0")
+        .ok_or_else(|| io::Error::other("Folder enumeration did not complete. Check storage permissions or reconnect."))?;
+    parse_folders(records)
 }
 
 fn parse_folders(bytes: &[u8]) -> io::Result<Vec<String>> {
@@ -453,6 +479,32 @@ mod tests {
 
     fn device(transport: u32) -> Device {
         parse_devices(&format!("SERIAL123 device usb:1 model:Test_Phone transport_id:{transport}")).remove(0)
+    }
+
+    #[test]
+    fn tracker_negotiates_the_local_host_service_and_reads_frames() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut client, _) = listener.accept().unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let expected = b"0014host:track-devices-l";
+            let mut request = [0; 24];
+            client.read_exact(&mut request).unwrap();
+            assert_eq!(&request, expected);
+            let body = "SERIAL123 device usb:1 transport_id:1\n";
+            write!(client, "OKAY{:04x}{body}", body.len()).unwrap();
+        });
+        let mut client = connect_tracker(address).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        assert_eq!(read_snapshot(&mut client).unwrap()[0].serial, "SERIAL123");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn authoritative_end_marker_rejects_partial_exec_out() {
+        assert_eq!(parse_folder_response(b"./line\nbreak\0FENRIR-END\0").unwrap(), ["line\nbreak"]);
+        assert!(parse_folder_response(b"./partial\0").is_err());
     }
 
     #[test]

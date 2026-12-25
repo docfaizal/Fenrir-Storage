@@ -20,11 +20,15 @@ if ($env:GITHUB_EVENT_NAME -eq 'pull_request') {
     )
 
     $component = if ($Workflow -eq 'windows.yml') { 'desktop' } else { 'android' }
+    $workflowFiles = @(".github/workflows/$Workflow", '.github/scripts/plan-build.ps1', '.gitattributes', 'LICENSE')
+    if ($Workflow -eq 'windows.yml') {
+        $workflowFiles += '.github/scripts/Write-DesktopNotices.ps1'
+    }
     $relevant = $paths | Where-Object {
         $_ -cnotmatch '(^|/)docs/|\.md$' -and (
             $_ -cmatch "^($component|shared|schemas|manifests|build-config)/" -or
             $_ -cmatch '^(manifest|schema)[^/]*\.json$' -or
-            $_ -cin @(".github/workflows/$Workflow", '.github/scripts/plan-build.ps1', '.gitattributes', 'LICENSE')
+            $_ -cin $workflowFiles
         )
     }
     # The API caps the changed-file list. Build conservatively if it is incomplete.

@@ -16,6 +16,7 @@ on:
       - '.gitattributes'
       - 'LICENSE'
       - '.github/scripts/plan-build.ps1'
+      - '.github/scripts/Write-DesktopNotices.ps1'
       - '.github/workflows/windows.yml'
       - '!**/docs/**'
       - '!**/*.md'

@@ -1,4 +1,3 @@
-
 use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, File, Metadata, ReadDir};
 use std::io::{self, Read};
@@ -40,8 +39,12 @@ pub struct Tree<K> {
 impl<K> Default for Tree<K> {
     fn default() -> Self {
         Self {
-            nodes: Vec::new(), visible: Vec::new(), selected: BTreeSet::new(),
-            revision: 0, measurement_pending: false, total: None,
+            nodes: Vec::new(),
+            visible: Vec::new(),
+            selected: BTreeSet::new(),
+            revision: 0,
+            measurement_pending: false,
+            total: None,
         }
     }
 }
@@ -53,14 +56,21 @@ impl<K> Tree<K> {
         self.revision = revision;
         if let Some(root) = root {
             self.nodes.push(Node {
-                entry: root, parent: None, children: None, open: false, loading: false, error: None,
+                entry: root,
+                parent: None,
+                children: None,
+                open: false,
+                loading: false,
+                error: None,
             });
             self.visible.push((0, 0));
         }
     }
 
     pub fn set_children(&mut self, parent: usize, result: Result<Vec<Entry<K>>, String>) {
-        let Some(node) = self.nodes.get_mut(parent) else { return };
+        let Some(node) = self.nodes.get_mut(parent) else {
+            return;
+        };
         node.loading = false;
         if node.children.is_some() {
             return;
@@ -68,7 +78,8 @@ impl<K> Tree<K> {
         let entries = match result {
             Ok(entries) if self.nodes.len() + entries.len() <= MAX_OPEN_NODES => entries,
             Ok(_) => {
-                self.nodes[parent].error = Some("Browsing limit reached. Choose a narrower root or reconnect.".into());
+                self.nodes[parent].error =
+                    Some("Browsing limit reached. Choose a narrower root or reconnect.".into());
                 return;
             }
             Err(error) => {
@@ -78,7 +89,12 @@ impl<K> Tree<K> {
         };
         let start = self.nodes.len();
         self.nodes.extend(entries.into_iter().map(|entry| Node {
-            entry, parent: Some(parent), children: None, open: false, loading: false, error: None,
+            entry,
+            parent: Some(parent),
+            children: None,
+            open: false,
+            loading: false,
+            error: None,
         }));
         let end = self.nodes.len();
         self.nodes[parent].children = Some((start..end).collect());
@@ -87,7 +103,9 @@ impl<K> Tree<K> {
     }
 
     pub fn expand(&mut self, index: usize) -> bool {
-        let Some(node) = self.nodes.get_mut(index) else { return false };
+        let Some(node) = self.nodes.get_mut(index) else {
+            return false;
+        };
         node.open = !node.open;
         let load = node.open && node.children.is_none() && !node.loading;
         if load {
@@ -101,9 +119,13 @@ impl<K> Tree<K> {
         self.visible.clear();
         let mut pending = vec![(0, 0)];
         while let Some((index, depth)) = pending.pop() {
-            let Some(node) = self.nodes.get(index) else { continue };
+            let Some(node) = self.nodes.get(index) else {
+                continue;
+            };
             self.visible.push((index, depth));
-            if node.open && let Some(children) = &node.children {
+            if node.open
+                && let Some(children) = &node.children
+            {
                 pending.extend(children.iter().rev().map(|&child| (child, depth + 1)));
             }
         }
@@ -121,16 +143,20 @@ impl<K> Tree<K> {
     }
 
     pub fn selection_roots(&self) -> Vec<usize> {
-        self.selected.iter().copied().filter(|&index| {
-            let mut parent = self.nodes[index].parent;
-            while let Some(index) = parent {
-                if self.selected.contains(&index) {
-                    return false;
+        self.selected
+            .iter()
+            .copied()
+            .filter(|&index| {
+                let mut parent = self.nodes[index].parent;
+                while let Some(index) = parent {
+                    if self.selected.contains(&index) {
+                        return false;
+                    }
+                    parent = self.nodes[index].parent;
                 }
-                parent = self.nodes[index].parent;
-            }
-            true
-        }).collect()
+                true
+            })
+            .collect()
     }
 }
 
@@ -148,7 +174,9 @@ pub fn local_folders(path: &Path) -> io::Result<Vec<Entry<PathBuf>>> {
                 expandable: true,
             });
             if folders.len() > MAX_CHILDREN {
-                return Err(io::Error::other("This directory exceeds the 5,000-folder browsing limit."));
+                return Err(io::Error::other(
+                    "This directory exceeds the 5,000-folder browsing limit.",
+                ));
             }
         }
     }
@@ -158,7 +186,8 @@ pub fn local_folders(path: &Path) -> io::Result<Vec<Entry<PathBuf>>> {
 
 fn is_link(metadata: &Metadata) -> bool {
     #[cfg(windows)]
-    if metadata.file_attributes() & 0x400 != 0 { // FILE_ATTRIBUTE_REPARSE_POINT
+    if metadata.file_attributes() & 0x400 != 0 {
+        // FILE_ATTRIBUTE_REPARSE_POINT
         return true;
     }
     metadata.file_type().is_symlink()
@@ -167,14 +196,19 @@ fn is_link(metadata: &Metadata) -> bool {
 pub fn local_size(root: &Path, deadline: Instant) -> io::Result<u64> {
     let root_metadata = fs::symlink_metadata(root)?;
     if is_link(&root_metadata) || !root_metadata.is_dir() {
-        return Err(io::Error::other("Select a regular directory for measurement."));
+        return Err(io::Error::other(
+            "Select a regular directory for measurement.",
+        ));
     }
     let mut directories: Vec<ReadDir> = vec![fs::read_dir(root)?];
     let mut bytes = 0_u64;
     let mut visited = 0;
     while let Some(dir) = directories.last_mut() {
         if Instant::now() >= deadline || visited >= 200_000 {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "Measurement limit reached. Select fewer folders."));
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Measurement limit reached. Select fewer folders.",
+            ));
         }
         if let Some(entry) = dir.next() {
             let path = entry?.path();
@@ -189,7 +223,9 @@ pub fn local_size(root: &Path, deadline: Instant) -> io::Result<u64> {
                 }
                 directories.push(fs::read_dir(&path)?);
             } else if entry.is_file() {
-                bytes = bytes.checked_add(entry.len()).ok_or_else(|| io::Error::other("Folder size overflow."))?;
+                bytes = bytes
+                    .checked_add(entry.len())
+                    .ok_or_else(|| io::Error::other("Folder size overflow."))?;
             }
         } else {
             directories.pop();
@@ -199,7 +235,11 @@ pub fn local_size(root: &Path, deadline: Instant) -> io::Result<u64> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum RecordState { Completed, Interrupted, Failed }
+pub enum RecordState {
+    Completed,
+    Interrupted,
+    Failed,
+}
 
 impl RecordState {
     pub fn label(&self) -> &str {
@@ -221,7 +261,9 @@ pub struct Record {
 fn legacy_manifest(path: &Path, archive: &str) -> io::Result<(String, u64, u64)> {
     const MANIFEST_LIMIT: usize = 4 * 1024 * 1024;
     let mut bytes = Vec::new();
-    File::open(path)?.take((MANIFEST_LIMIT + 1) as u64).read_to_end(&mut bytes)?;
+    File::open(path)?
+        .take((MANIFEST_LIMIT + 1) as u64)
+        .read_to_end(&mut bytes)?;
     if bytes.len() > MANIFEST_LIMIT {
         return Err(io::Error::other("Manifest exceeds browsing limit."));
     }
@@ -232,13 +274,19 @@ fn legacy_manifest(path: &Path, archive: &str) -> io::Result<(String, u64, u64)>
     if !matches!(format, Some(1 | 2))
         || json["archive"].as_str() != Some(archive)
         || !archive.ends_with(".tar")
-        || selected.is_empty() || selected.len() > 1024
-        || sha.len() != 64 || !sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || selected.is_empty()
+        || selected.len() > 1024
+        || sha.len() != 64
+        || !sha.bytes().all(|byte| byte.is_ascii_hexdigit())
     {
         return Err(io::Error::other("Unrecognized legacy manifest."));
     }
-    let archive_size = json["archive_bytes"].as_u64().ok_or_else(|| io::Error::other("Invalid archive size."))?;
-    let payload_size = json["counts"]["payload_bytes"].as_u64().ok_or_else(|| io::Error::other("Invalid payload size."))?;
+    let archive_size = json["archive_bytes"]
+        .as_u64()
+        .ok_or_else(|| io::Error::other("Invalid archive size."))?;
+    let payload_size = json["counts"]["payload_bytes"]
+        .as_u64()
+        .ok_or_else(|| io::Error::other("Invalid payload size."))?;
     Ok((selected.into(), archive_size, payload_size))
 }
 
@@ -249,14 +297,19 @@ pub fn legacy_catalog(root: &Path) -> io::Result<(Vec<Entry<PathBuf>>, Vec<Recor
         let entry = entry?;
         let path = entry.path();
         let metadata = fs::symlink_metadata(&path)?;
-        if metadata.is_file() && !is_link(&metadata)
+        if metadata.is_file()
+            && !is_link(&metadata)
             && let Some(name) = entry.file_name().to_str()
             && name.starts_with("ds_")
-            && [".tar", ".tar.json", ".tar.json.pending", ".tar.part"].iter().any(|suffix| name.ends_with(suffix))
+            && [".tar", ".tar.json", ".tar.json.pending", ".tar.part"]
+                .iter()
+                .any(|suffix| name.ends_with(suffix))
         {
             paths.push((name.to_owned(), path, metadata.len()));
             if paths.len() > MAX_CHILDREN {
-                return Err(io::Error::other("Legacy backup set exceeds the catalog limit."));
+                return Err(io::Error::other(
+                    "Legacy backup set exceeds the catalog limit.",
+                ));
             }
         }
     }
@@ -265,47 +318,62 @@ pub fn legacy_catalog(root: &Path) -> io::Result<(Vec<Entry<PathBuf>>, Vec<Recor
     let mut folders = Vec::new();
     let mut records = Vec::new();
     for (name, path, _) in &paths {
-        let Some(archive) = name.strip_suffix(".json") else { continue };
+        let Some(archive) = name.strip_suffix(".json") else {
+            continue;
+        };
         seen.insert(archive.to_owned());
-        let archive_file = paths.binary_search_by(|item| item.0.as_str().cmp(archive)).ok().map(|index| &paths[index]);
+        let archive_file = paths
+            .binary_search_by(|item| item.0.as_str().cmp(archive))
+            .ok()
+            .map(|index| &paths[index]);
         match (legacy_manifest(path, archive), archive_file) {
-            (Ok((selected, archive_size, payload_size)), Some((_, archive_path, bytes))) if archive_size == *bytes => {
+            (Ok((selected, archive_size, payload_size)), Some((_, archive_path, bytes)))
+                if archive_size == *bytes =>
+            {
                 folders.push(Entry {
-                    path: archive_path.clone(), label: selected.clone(), bytes: Some(payload_size), expandable: false,
+                    path: archive_path.clone(),
+                    label: selected.clone(),
+                    bytes: Some(payload_size),
+                    expandable: false,
                 });
                 records.push(Record {
-                    name: selected, state: RecordState::Completed,
-                    verification: "Size matches; SHA-256 pending", detail: "Published legacy archive and manifest",
+                    name: selected,
+                    state: RecordState::Completed,
+                    verification: "Size matches; SHA-256 pending",
+                    detail: "Published legacy archive and manifest",
                 });
             }
             _ => records.push(Record {
-                name: archive.into(), state: RecordState::Failed,
-                verification: "Incomplete or invalid", detail: "Archive or manifest is missing, invalid, or size-mismatched",
+                name: archive.into(),
+                state: RecordState::Failed,
+                verification: "Incomplete or invalid",
+                detail: "Archive or manifest is missing, invalid, or size-mismatched",
             }),
         }
     }
     for (name, _, _) in &paths {
-        let (archive, interrupted) = if let Some(archive) = name.strip_suffix(".json.pending") {
-            (archive, true)
-        } else if let Some(archive) = name.strip_suffix(".part") {
-            (archive, true)
-        } else if name.ends_with(".tar") {
-            continue;
-        } else {
+        let Some(archive) = name
+            .strip_suffix(".json.pending")
+            .or_else(|| name.strip_suffix(".part"))
+        else {
             continue;
         };
-        if seen.insert(archive.into()) && interrupted {
+        if seen.insert(archive.into()) {
             records.push(Record {
-                name: archive.into(), state: RecordState::Interrupted,
-                verification: "Pending", detail: "Partial archive or unpublished manifest",
+                name: archive.into(),
+                state: RecordState::Interrupted,
+                verification: "Pending",
+                detail: "Partial archive or unpublished manifest",
             });
         }
     }
     for (name, _, _) in &paths {
         if name.ends_with(".tar") && seen.insert(name.clone()) {
             records.push(Record {
-                name: name.clone(), state: RecordState::Failed,
-                verification: "Manifest missing", detail: "Archive is not a published Fenrir backup",
+                name: name.clone(),
+                state: RecordState::Failed,
+                verification: "Manifest missing",
+                detail: "Archive is not a published Fenrir backup",
             });
         }
     }
@@ -321,18 +389,32 @@ mod tests {
     struct Fixture(PathBuf);
     impl Fixture {
         fn new() -> Self {
-            let name = format!("fenrir-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
+            let name = format!(
+                "fenrir-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            );
             let path = std::env::temp_dir().join(name);
             fs::create_dir(&path).unwrap();
             Self(path)
         }
     }
     impl Drop for Fixture {
-        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 
     fn folder(path: &'static str) -> Entry<&'static str> {
-        Entry { path, label: path.into(), bytes: None, expandable: true }
+        Entry {
+            path,
+            label: path.into(),
+            bytes: None,
+            expandable: true,
+        }
     }
 
     #[test]
@@ -361,21 +443,31 @@ mod tests {
         let files = local_folders(&fixture.0).unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, child);
-        assert_eq!(local_size(&fixture.0, Instant::now() + Duration::from_secs(2)).unwrap(), 7);
+        assert_eq!(
+            local_size(&fixture.0, Instant::now() + Duration::from_secs(2)).unwrap(),
+            7
+        );
     }
 
     #[test]
     fn catalog_labels_completed_interrupted_and_failed_legacy_records() {
         let fixture = Fixture::new();
         fs::write(fixture.0.join("ds_ok.tar"), b"abc").unwrap();
-        let json = format!(r#"{{"format":2,"selected":"DCIM/Camera","archive":"ds_ok.tar","archive_bytes":3,"sha256":"{}","counts":{{"payload_bytes":2}}}}"#, "0".repeat(64));
+        let json = format!(
+            r#"{{"format":2,"selected":"DCIM/Camera","archive":"ds_ok.tar","archive_bytes":3,"sha256":"{}","counts":{{"payload_bytes":2}}}}"#,
+            "0".repeat(64)
+        );
         fs::write(fixture.0.join("ds_ok.tar.json"), json).unwrap();
         fs::write(fixture.0.join("ds_pending.tar.part"), b"").unwrap();
         fs::write(fixture.0.join("ds_bad.tar.json"), b"invalid").unwrap();
         let (folders, records) = legacy_catalog(&fixture.0).unwrap();
         assert_eq!(folders.len(), 1);
         assert_eq!(folders[0].bytes, Some(2));
-        for state in [RecordState::Completed, RecordState::Interrupted, RecordState::Failed] {
+        for state in [
+            RecordState::Completed,
+            RecordState::Interrupted,
+            RecordState::Failed,
+        ] {
             assert!(records.iter().any(|record| record.state == state));
         }
     }

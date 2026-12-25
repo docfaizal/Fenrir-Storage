@@ -1,4 +1,3 @@
-
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::time::{Duration, Instant};
@@ -9,23 +8,40 @@ use crate::adb::{Adb, Capabilities, Device, RootChecks};
 use crate::browser::{self, Entry, Record};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Panel { Backup, Destination, Restore }
+pub enum Panel {
+    Backup,
+    Destination,
+    Restore,
+}
 
 pub enum Request {
     Refresh(u64),
     Roster(Vec<Device>),
     Probe(u64, Device),
     Remote {
-        panel: Panel, location: u64, index: usize, serial: String, path: String, root: bool,
+        panel: Panel,
+        location: u64,
+        index: usize,
+        serial: String,
+        path: String,
+        root: bool,
     },
     Local {
-        location: u64, index: usize, path: PathBuf,
+        location: u64,
+        index: usize,
+        path: PathBuf,
     },
     MeasureRemote {
-        location: u64, revision: u64, serial: String, paths: Vec<String>, root: bool,
+        location: u64,
+        revision: u64,
+        serial: String,
+        paths: Vec<String>,
+        root: bool,
     },
     MeasureLocal {
-        location: u64, revision: u64, paths: Vec<(PathBuf, Option<u64>)>,
+        location: u64,
+        revision: u64,
+        paths: Vec<(PathBuf, Option<u64>)>,
     },
 }
 
@@ -67,7 +83,9 @@ pub fn run(requests: Receiver<Request>, tx: SyncSender<Event>, context: egui::Co
                 if let Some(adb) = &adb {
                     let events = tx.clone();
                     let repaint = context.clone();
-                    match adb.track(move |devices| publish(&events, &repaint, Event::Devices(ticket, devices))) {
+                    match adb.track(move |devices| {
+                        publish(&events, &repaint, Event::Devices(ticket, devices))
+                    }) {
                         Ok(watcher) => tracker = Some(watcher),
                         Err(_) => publish(&tx, &context, Event::Devices(ticket, None)),
                     }
@@ -78,18 +96,37 @@ pub fn run(requests: Receiver<Request>, tx: SyncSender<Event>, context: egui::Co
                 roots.observe(&devices);
                 continue;
             }
-            Request::Probe(ticket, device) => {
-                Event::Probed(ticket, with_adb(adb.as_ref(), |adb| adb.probe(&device, &mut roots)))
-            }
-            Request::Remote { panel, location, index, serial, path, root } => {
-                let result = with_adb(adb.as_ref(), |adb| adb.folders(&serial, &path, root)).map(|names| {
-                    names.into_iter().map(|name| Entry {
-                        path: format!("{path}/{name}"), label: name, bytes: None, expandable: true,
-                    }).collect()
-                });
+            Request::Probe(ticket, device) => Event::Probed(
+                ticket,
+                with_adb(adb.as_ref(), |adb| adb.probe(&device, &mut roots)),
+            ),
+            Request::Remote {
+                panel,
+                location,
+                index,
+                serial,
+                path,
+                root,
+            } => {
+                let result =
+                    with_adb(adb.as_ref(), |adb| adb.folders(&serial, &path, root)).map(|names| {
+                        names
+                            .into_iter()
+                            .map(|name| Entry {
+                                path: format!("{path}/{name}"),
+                                label: name,
+                                bytes: None,
+                                expandable: true,
+                            })
+                            .collect()
+                    });
                 Event::Remote(panel, location, index, result)
             }
-            Request::Local { location, index, path } => {
+            Request::Local {
+                location,
+                index,
+                path,
+            } => {
                 let mut folders = message(browser::local_folders(&path));
                 if index == 0 {
                     let catalog = message(browser::legacy_catalog(&path));
@@ -103,14 +140,23 @@ pub fn run(requests: Receiver<Request>, tx: SyncSender<Event>, context: egui::Co
                 }
                 Event::Local(location, index, folders)
             }
-            Request::MeasureRemote { location, revision, serial, paths, root } => {
+            Request::MeasureRemote {
+                location,
+                revision,
+                serial,
+                paths,
+                root,
+            } => {
                 let result = with_adb(adb.as_ref(), |adb| {
                     let deadline = Instant::now() + Duration::from_secs(20);
                     let mut total = 0_u64;
                     for path in paths {
                         let remaining = deadline.saturating_duration_since(Instant::now());
                         if remaining.is_zero() {
-                            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "Measurement timed out. Select fewer folders."));
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "Measurement timed out. Select fewer folders.",
+                            ));
                         }
                         total = add(total, adb.folder_size(&serial, &path, root, remaining)?)?;
                     }
@@ -118,7 +164,11 @@ pub fn run(requests: Receiver<Request>, tx: SyncSender<Event>, context: egui::Co
                 });
                 Event::Measured(Panel::Backup, location, revision, result)
             }
-            Request::MeasureLocal { location, revision, paths } => {
+            Request::MeasureLocal {
+                location,
+                revision,
+                paths,
+            } => {
                 let deadline = Instant::now() + Duration::from_secs(15);
                 let result = paths.into_iter().try_fold(0_u64, |total, (path, known)| {
                     let bytes = match known {
@@ -146,5 +196,7 @@ fn with_adb<T>(
 }
 
 fn add(total: u64, size: u64) -> std::io::Result<u64> {
-    total.checked_add(size).ok_or_else(|| std::io::Error::other("Selected size overflow."))
+    total
+        .checked_add(size)
+        .ok_or_else(|| std::io::Error::other("Selected size overflow."))
 }
