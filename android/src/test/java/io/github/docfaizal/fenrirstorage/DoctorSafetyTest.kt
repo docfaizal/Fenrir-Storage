@@ -18,6 +18,7 @@ class DoctorSafetyTest {
         val root = Paths.get("/storage/emulated/0")
         assertTrue(restricted(root, root.resolve("Android/data/example/file")))
         assertTrue(restricted(root, root.resolve("Android/obb")))
+        assertTrue(restricted(root, root.resolve("ANDROID/DATA/example")))
         assertFalse(restricted(root, root.resolve("DCIM/Android/data/example")))
         assertFalse(restricted(root, root.resolve("Android/database")))
     }

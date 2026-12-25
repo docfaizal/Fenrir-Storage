@@ -95,7 +95,10 @@ pub(super) fn run(
     }) {
         return Err(invalid("Android created an unexpected staging path."));
     }
-    session.shell(&format!("umask 077; : > {}", quote(&format!("{stage}/.nomedia"))))?;
+    session.shell(&format!(
+        "umask 077; : > {}",
+        quote(&format!("{stage}/.nomedia"))
+    ))?;
     let result: io::Result<String> = (|| {
         session.phase("Restoring", Some(total.saturating_sub(skipped)));
         match method {
@@ -134,12 +137,13 @@ pub(super) fn run(
 }
 
 fn allowed(path: &str) -> io::Result<()> {
-    if belongs(path, &format!("{SHARED}/Android/data")) {
+    let path = path.to_ascii_lowercase();
+    if belongs(&path, "/storage/emulated/0/android/data") {
         return Err(denied(
             "Android/data requires a separate app-aware restore; Fenrir will not write it as root.",
         ));
     }
-    if belongs(path, &format!("{SHARED}/Android/obb")) {
+    if belongs(&path, "/storage/emulated/0/android/obb") {
         return Err(denied(
             "Android/obb requires a separate app-aware restore; Fenrir will not write it as root.",
         ));
@@ -275,7 +279,10 @@ fn find_manifest(path: &Path) -> io::Result<Option<(PathBuf, PathBuf)>> {
                 if matches!(
                     error.kind(),
                     io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) => continue,
+                ) =>
+            {
+                continue;
+            }
             Err(error) => return Err(error),
         }
     }
@@ -465,11 +472,12 @@ fn stream(session: &mut Transfer<'_>, plan: &mut [Item], stage: &str) -> io::Res
         "elif head -c 1024 /dev/zero | tar -o -tf - >/dev/null 2>&1; then printf sanitized; ",
         "else echo 'Android TAR cannot extract while ignoring archive ownership.' >&2; exit 1; fi"
     ))?;
-    let modes = if options == b"safe" { " --no-same-permissions" } else { "" };
-    let script = format!(
-        "umask 077; tar -o{modes} -xf - -C {}",
-        quote(stage)
-    );
+    let modes = if options == b"safe" {
+        " --no-same-permissions"
+    } else {
+        ""
+    };
+    let script = format!("umask 077; tar -o{modes} -xf - -C {}", quote(stage));
     session.command(
         &["shell", "-T", &script],
         true,
@@ -660,23 +668,38 @@ fn verify_and_publish(
             expected.clear();
         }
     }
-    if !commands.is_empty() { rounded += verify_metadata(session, &commands, &expected)?; }
+    if !commands.is_empty() {
+        rounded += verify_metadata(session, &commands, &expected)?;
+    }
     Ok(rounded)
 }
 
-fn verify_metadata(session: &mut Transfer<'_>, script: &str, expected: &[&Item]) -> io::Result<usize> {
+fn verify_metadata(
+    session: &mut Transfer<'_>,
+    script: &str,
+    expected: &[&Item],
+) -> io::Result<usize> {
     let reply = session.shell(script)?;
     let reply = std::str::from_utf8(&reply).map_err(io::Error::other)?;
     let mut lines = reply.lines();
     let mut rounded = 0;
     for item in expected {
-        let (length, actual) = Stamp::android_stat(lines.next().ok_or_else(|| invalid("Incomplete destination metadata."))?)?;
+        let (length, actual) = Stamp::android_stat(
+            lines
+                .next()
+                .ok_or_else(|| invalid("Incomplete destination metadata."))?,
+        )?;
         if actual.seconds != item.stamp.seconds || (!item.directory && length != item.size) {
-            return Err(io::Error::other(format!("Destination timestamp or size differs: {}", item.name)));
+            return Err(io::Error::other(format!(
+                "Destination timestamp or size differs: {}",
+                item.name
+            )));
         }
         rounded += usize::from(actual.nanos != item.stamp.nanos);
     }
-    if lines.next().is_some() { return Err(invalid("Unexpected destination metadata.")); }
+    if lines.next().is_some() {
+        return Err(invalid("Unexpected destination metadata."));
+    }
     Ok(rounded)
 }
 
@@ -696,6 +719,7 @@ mod tests {
     fn android_app_storage_paths_are_rejected_individually() {
         assert!(allowed("/storage/emulated/0/Android/data/com.example/file").is_err());
         assert!(allowed("/storage/emulated/0/Android/obb").is_err());
+        assert!(allowed("/storage/emulated/0/ANDROID/DATA").is_err());
         assert!(allowed("/storage/emulated/0/DCIM/Android/data").is_ok());
     }
 

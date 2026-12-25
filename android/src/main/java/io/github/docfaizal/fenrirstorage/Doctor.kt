@@ -53,8 +53,12 @@ internal fun resolveRelative(files: StorageFiles, input: String): Path {
     return files.checked(files.root.resolve(input))
 }
 
-internal fun restricted(root: Path, path: Path): Boolean =
-    listOf("Android/data", "Android/obb").any { path.startsWith(root.resolve(it)) }
+internal fun restricted(root: Path, path: Path): Boolean {
+    if (!path.startsWith(root)) return true
+    val parts = root.relativize(path).iterator()
+    return parts.hasNext() && parts.next().toString().equals("Android", ignoreCase = true) &&
+        parts.hasNext() && parts.next().toString().let { it.equals("data", true) || it.equals("obb", true) }
+}
 
 internal fun auditRestore(context: Context, files: StorageFiles, folder: Path): DoctorReport {
     val scope = files.checked(folder)

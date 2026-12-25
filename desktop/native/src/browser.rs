@@ -598,8 +598,12 @@ pub fn legacy_catalog(root: &Path) -> io::Result<(Vec<Entry<PathBuf>>, Vec<Recor
         let entry = entry?;
         let path = entry.path();
         let metadata = fs::symlink_metadata(&path)?;
-        if metadata.is_dir() && !is_link(&metadata)
-            && entry.file_name().to_str().is_some_and(|name| name.starts_with("Fenrir-"))
+        if metadata.is_dir()
+            && !is_link(&metadata)
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("Fenrir-"))
             && let Some(record) = native_record(&path)?
         {
             records.push(record);
@@ -690,27 +694,48 @@ pub fn legacy_catalog(root: &Path) -> io::Result<(Vec<Entry<PathBuf>>, Vec<Recor
 }
 
 fn native_record(folder: &Path) -> io::Result<Option<Record>> {
-    let Some(name) = folder.file_name().and_then(|name| name.to_str()) else { return Ok(None); };
-    if !name.starts_with("Fenrir-") { return Ok(None); }
+    let Some(name) = folder.file_name().and_then(|name| name.to_str()) else {
+        return Ok(None);
+    };
+    if !name.starts_with("Fenrir-") {
+        return Ok(None);
+    }
     let manifest = folder.join("fenrir-manifest.json");
     let pending = name.ends_with(".incomplete");
     let data = match manifest.symlink_metadata() {
-        Ok(metadata) if metadata.is_file() && !is_link(&metadata) && metadata.len() <= 64 * 1024 * 1024 => {
-            serde_json::from_reader::<_, serde_json::Value>(io::BufReader::new(File::open(manifest)?)).ok()
+        Ok(metadata)
+            if metadata.is_file() && !is_link(&metadata) && metadata.len() <= 64 * 1024 * 1024 =>
+        {
+            serde_json::from_reader::<_, serde_json::Value>(io::BufReader::new(File::open(
+                manifest,
+            )?))
+            .ok()
         }
         Ok(_) => None,
         Err(error) if error.kind() == io::ErrorKind::NotFound && !pending => return Ok(None),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
     };
-    let complete = !pending && data.as_ref().is_some_and(|json| {
-        json["version"].as_u64() == Some(1) && json["status"].as_str() == Some("complete")
-            && json["destination_verified"].as_bool() == Some(true)
-    });
+    let complete = !pending
+        && data.as_ref().is_some_and(|json| {
+            json["version"].as_u64() == Some(1)
+                && json["status"].as_str() == Some("complete")
+                && json["destination_verified"].as_bool() == Some(true)
+        });
     Ok(Some(Record {
         name: name.into(),
-        state: if complete { RecordState::Completed } else if pending { RecordState::Interrupted } else { RecordState::Failed },
-        verification: if complete { "Verified during backup" } else { "Unverified" },
+        state: if complete {
+            RecordState::Completed
+        } else if pending {
+            RecordState::Interrupted
+        } else {
+            RecordState::Failed
+        },
+        verification: if complete {
+            "Verified during backup"
+        } else {
+            "Unverified"
+        },
         detail: "Fenrir native backup snapshot. History reads the manifest without recomputing file hashes.",
     }))
 }

@@ -462,7 +462,9 @@ impl Fenrir {
             Some("Open an accessible Android storage location.")
         } else if restore && self.use_root {
             Some("Switch to shared storage to restore using Android's normal permissions.")
-        } else if restore && self.windows.coverage_incomplete || !restore && self.android.coverage_incomplete {
+        } else if restore && self.windows.coverage_incomplete
+            || !restore && self.android.coverage_incomplete
+        {
             Some("Expand partially selected folders so all checked items can be resolved.")
         } else if restore && self.windows.roots.is_empty()
             || !restore && self.android.roots.is_empty()

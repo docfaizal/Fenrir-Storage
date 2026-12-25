@@ -139,15 +139,18 @@ impl<'a> Transfer<'a> {
                         ));
                     }
                 }
-                backup::run(&mut transfer, backup::Options {
-                    root,
-                    selection: &selection,
-                    destination: &destination,
-                    requested: method,
-                    verify_source,
-                    resume,
-                    estimate,
-                })
+                backup::run(
+                    &mut transfer,
+                    backup::Options {
+                        root,
+                        selection: &selection,
+                        destination: &destination,
+                        requested: method,
+                        verify_source,
+                        resume,
+                        estimate,
+                    },
+                )
             }
             Job::Restore {
                 source,
@@ -245,8 +248,10 @@ impl<'a> Transfer<'a> {
                         return Ok(status);
                     }
                     let last = activity.load(Ordering::Relaxed);
-                    let stopping = cancelled.load(Ordering::Relaxed) || last == u64::MAX
-                        || start.elapsed().as_millis() as u64 > last.saturating_add(idle_limit.as_millis() as u64);
+                    let stopping = cancelled.load(Ordering::Relaxed)
+                        || last == u64::MAX
+                        || start.elapsed().as_millis() as u64
+                            > last.saturating_add(idle_limit.as_millis() as u64);
                     if stopping
                         || !matches!(
                             signal.recv_timeout(Duration::from_millis(100)),
@@ -304,7 +309,9 @@ impl<'a> Transfer<'a> {
             loop {
                 state.check()?;
                 let count = output.read(&mut chunk)?;
-                if count == 0 { return Ok(()); }
+                if count == 0 {
+                    return Ok(());
+                }
                 note(activity, started);
                 for byte in &chunk[..count] {
                     if matches!(*byte, b'\r' | b'\n') {
@@ -327,7 +334,11 @@ impl<'a> Transfer<'a> {
 fn sync_percent(prefix: &[u8]) -> Option<u8> {
     let progress = std::str::from_utf8(prefix).ok()?.strip_prefix('[')?;
     let (percent, _) = progress.split_once("%]")?;
-    percent.trim().parse::<u8>().ok().filter(|value| *value <= 100)
+    percent
+        .trim()
+        .parse::<u8>()
+        .ok()
+        .filter(|value| *value <= 100)
 }
 
 fn read_messages(mut input: impl Read) -> io::Result<String> {
@@ -445,13 +456,24 @@ mod tests {
             let mut samples = [Duration::ZERO; 3];
             for sample in &mut samples {
                 let started = Instant::now();
-                let (bytes, hash) = hash_copy(&mut fixture.as_slice(), &mut io::sink(), &mut buffer, |_| Ok(())).unwrap();
+                let (bytes, hash) = hash_copy(
+                    &mut fixture.as_slice(),
+                    &mut io::sink(),
+                    &mut buffer,
+                    |_| Ok(()),
+                )
+                .unwrap();
                 *sample = started.elapsed();
                 assert_eq!(bytes, fixture.len() as u64);
                 assert_eq!(hash, expected);
             }
             samples.sort_unstable();
-            writeln!(io::stdout().lock(), "Fenrir synthetic buffer check: {kib} KiB, median {:?} for 8 MiB + SHA-256", samples[1]).unwrap();
+            writeln!(
+                io::stdout().lock(),
+                "Fenrir synthetic buffer check: {kib} KiB, median {:?} for 8 MiB + SHA-256",
+                samples[1]
+            )
+            .unwrap();
         }
     }
 

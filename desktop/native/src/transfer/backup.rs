@@ -57,11 +57,18 @@ impl Stamp {
 
     pub(super) fn android_stat(line: &str) -> io::Result<(u64, Self)> {
         let mut parts = line.split_whitespace();
-        let bytes = parts.next().and_then(|n| n.parse().ok()).ok_or_else(|| invalid("Android stat returned an invalid size."))?;
-        let seconds = parts.next().and_then(|n| n.parse().ok()).ok_or_else(|| invalid("Android stat returned an invalid timestamp."))?;
+        let bytes = parts
+            .next()
+            .and_then(|n| n.parse().ok())
+            .ok_or_else(|| invalid("Android stat returned an invalid size."))?;
+        let seconds = parts
+            .next()
+            .and_then(|n| n.parse().ok())
+            .ok_or_else(|| invalid("Android stat returned an invalid timestamp."))?;
         let mut stamp = Self::seconds(seconds);
         if let Some((_, fraction)) = parts.nth(1).and_then(|time| time.split_once('.'))
-            && !fraction.is_empty() && fraction.len() <= 9
+            && !fraction.is_empty()
+            && fraction.len() <= 9
             && let Ok(value) = fraction.parse::<u32>()
         {
             stamp.nanos = value * 10_u32.pow(9 - fraction.len() as u32);
@@ -85,8 +92,15 @@ impl Stamp {
         let time = self.time()?;
         file.set_times(FileTimes::new().set_modified(time))?;
         let actual = file.metadata()?.modified()?;
-        if actual.duration_since(time).or_else(|_| time.duration_since(actual)).map_err(io::Error::other)? > Duration::from_nanos(99) {
-            return Err(invalid("The destination filesystem did not retain the source timestamp."));
+        if actual
+            .duration_since(time)
+            .or_else(|_| time.duration_since(actual))
+            .map_err(io::Error::other)?
+            > Duration::from_nanos(99)
+        {
+            return Err(invalid(
+                "The destination filesystem did not retain the source timestamp.",
+            ));
         }
         Ok(())
     }
@@ -247,7 +261,15 @@ pub(super) struct Options<'a> {
 }
 
 pub(super) fn run(connection: &mut Transfer<'_>, options: Options<'_>) -> io::Result<String> {
-    let Options { root, selection: selected, destination, requested, verify_source, resume, estimate } = options;
+    let Options {
+        root,
+        selection: selected,
+        destination,
+        requested,
+        verify_source,
+        resume,
+        estimate,
+    } = options;
     if selected.is_empty() {
         return Err(invalid("Select Android files or folders first."));
     }
@@ -273,7 +295,11 @@ pub(super) fn run(connection: &mut Transfer<'_>, options: Options<'_>) -> io::Re
             quote(&selected[0])
         );
         let reply = String::from_utf8(connection.shell(&script)?).map_err(io::Error::other)?;
-        if reply.trim().is_empty() { None } else { Some(Stamp::android_stat(&reply)?) }
+        if reply.trim().is_empty() {
+            None
+        } else {
+            Some(Stamp::android_stat(&reply)?)
+        }
     } else {
         None
     };
@@ -293,9 +319,18 @@ pub(super) fn run(connection: &mut Transfer<'_>, options: Options<'_>) -> io::Re
     }
     let mut ordered = paths.clone();
     ordered.sort_unstable();
-    let request = serde_json::to_vec(&(connection.device.serial.as_str(), base, &ordered, method.label()))?;
+    let request = serde_json::to_vec(&(
+        connection.device.serial.as_str(),
+        base,
+        &ordered,
+        method.label(),
+    ))?;
     let request = format!("{:x}", Sha256::digest(&request));
-    let previous = if resume { find_checkpoint(destination, &request)? } else { None };
+    let previous = if resume {
+        find_checkpoint(destination, &request)?
+    } else {
+        None
+    };
     let (mut snapshot, completed) = Snapshot::allocate(destination, request)?;
     let result = (|| {
         snapshot.manifest(method, false, false)?;
@@ -304,10 +339,23 @@ pub(super) fn run(connection: &mut Transfer<'_>, options: Options<'_>) -> io::Re
             recover_files(connection, &mut snapshot, &folder, &manifest, &paths)?;
         }
         let reused = snapshot.entries.len();
-        let total = if reused > 0 { None } else { single.map(|(bytes, _)| bytes).or(estimate) };
-        connection.phase(if method == Method::Direct { "Direct ADB backup" } else { "Backing up" }, total);
+        let total = if reused > 0 {
+            None
+        } else {
+            single.map(|(bytes, _)| bytes).or(estimate)
+        };
+        connection.phase(
+            if method == Method::Direct {
+                "Direct ADB backup"
+            } else {
+                "Backing up"
+            },
+            total,
+        );
         match method {
-            Method::Tar if reused > 0 => stream_remaining(connection, &mut snapshot, base, root, &paths)?,
+            Method::Tar if reused > 0 => {
+                stream_remaining(connection, &mut snapshot, base, root, &paths)?
+            }
             Method::Tar => stream(connection, &mut snapshot, base, root, &paths)?,
             Method::Direct if reused == 0 => {
                 let (bytes, stamp) = single.expect("validated direct file");
@@ -329,7 +377,10 @@ pub(super) fn run(connection: &mut Transfer<'_>, options: Options<'_>) -> io::Re
         collect_media_dates(connection, &mut snapshot.entries)?;
         snapshot.manifest(method, true, source_verified)?;
         fs::rename(&snapshot.stage, &completed)?;
-        Ok(format!("Backup verified · {reused} file(s) reused · {}", completed.display()))
+        Ok(format!(
+            "Backup verified · {reused} file(s) reused · {}",
+            completed.display()
+        ))
     })();
     result.map_err(|error: io::Error| {
         let _ = snapshot.manifest(method, false, false);
@@ -367,21 +418,48 @@ fn stream(
     )
 }
 
-fn find_checkpoint(destination: &Path, request: &str) -> io::Result<Option<(PathBuf, serde_json::Value)>> {
+fn find_checkpoint(
+    destination: &Path,
+    request: &str,
+) -> io::Result<Option<(PathBuf, serde_json::Value)>> {
     let root = destination.canonicalize()?;
-    let mut folders = fs::read_dir(root)?.filter_map(Result::ok).filter(|entry| {
-        entry.file_name().to_str().is_some_and(|name| name.starts_with("Fenrir-") && name.ends_with(".incomplete"))
-            && entry.file_type().is_ok_and(|kind| kind.is_dir() && !kind.is_symlink())
-    }).map(|entry| entry.path()).collect::<Vec<_>>();
+    let mut folders =
+        fs::read_dir(root)?
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry.file_name().to_str().is_some_and(|name| {
+                    name.starts_with("Fenrir-") && name.ends_with(".incomplete")
+                }) && entry
+                    .file_type()
+                    .is_ok_and(|kind| kind.is_dir() && !kind.is_symlink())
+            })
+            .map(|entry| entry.path())
+            .collect::<Vec<_>>();
     folders.sort_unstable();
     for folder in folders.into_iter().rev() {
         let path = folder.join("fenrir-manifest.json");
-        let Ok(attributes) = path.symlink_metadata() else { continue; };
-        if !attributes.is_file() || attributes.file_type().is_symlink() || attributes.len() > 64 * 1024 * 1024 { continue; }
-        let Ok(file) = File::open(path) else { continue; };
-        let Ok(manifest) = serde_json::from_reader::<_, serde_json::Value>(io::BufReader::new(file)) else { continue; };
-        if manifest["request"].as_str() == Some(request) && manifest["version"].as_u64() == Some(1)
-            && manifest["entries"].as_array().is_some_and(|entries| !entries.is_empty())
+        let Ok(attributes) = path.symlink_metadata() else {
+            continue;
+        };
+        if !attributes.is_file()
+            || attributes.file_type().is_symlink()
+            || attributes.len() > 64 * 1024 * 1024
+        {
+            continue;
+        }
+        let Ok(file) = File::open(path) else {
+            continue;
+        };
+        let Ok(manifest) =
+            serde_json::from_reader::<_, serde_json::Value>(io::BufReader::new(file))
+        else {
+            continue;
+        };
+        if manifest["request"].as_str() == Some(request)
+            && manifest["version"].as_u64() == Some(1)
+            && manifest["entries"]
+                .as_array()
+                .is_some_and(|entries| !entries.is_empty())
         {
             return Ok(Some((folder, manifest)));
         }
@@ -390,97 +468,207 @@ fn find_checkpoint(destination: &Path, request: &str) -> io::Result<Option<(Path
 }
 
 fn recover_files(
-    connection: &mut Transfer<'_>, snapshot: &mut Snapshot, previous: &Path,
-    manifest: &serde_json::Value, selected: &[&str],
+    connection: &mut Transfer<'_>,
+    snapshot: &mut Snapshot,
+    previous: &Path,
+    manifest: &serde_json::Value,
+    selected: &[&str],
 ) -> io::Result<()> {
     let folder = previous.join("files").canonicalize()?;
-    if !folder.starts_with(previous.canonicalize()?) { return Err(invalid("Previous snapshot contents redirect outside the checkpoint.")); }
+    if !folder.starts_with(previous.canonicalize()?) {
+        return Err(invalid(
+            "Previous snapshot contents redirect outside the checkpoint.",
+        ));
+    }
     let mut buffer = vec![0; BUFFER];
-    let entries = manifest["entries"].as_array().ok_or_else(|| invalid("Checkpoint entries are missing."))?;
+    let entries = manifest["entries"]
+        .as_array()
+        .ok_or_else(|| invalid("Checkpoint entries are missing."))?;
     for record in entries {
         connection.check()?;
-        if record["kind"].as_str() != Some("file") { continue; }
-        let path = relative(record["path"].as_str().ok_or_else(|| invalid("Checkpoint source path is missing."))?)?;
-        if !selected.iter().any(|selection| belongs(path, selection)) || snapshot.seen.contains(path) {
-            return Err(invalid("Checkpoint paths overlap or are outside the selection."));
+        if record["kind"].as_str() != Some("file") {
+            continue;
         }
-        let stored = relative(record["stored_path"].as_str().ok_or_else(|| invalid("Checkpoint file path is missing."))?)?;
-        if !stored.split('/').all(windows_name_or_mapping) { return Err(invalid("Unsafe Windows path in checkpoint.")); }
+        let path = relative(
+            record["path"]
+                .as_str()
+                .ok_or_else(|| invalid("Checkpoint source path is missing."))?,
+        )?;
+        if !selected.iter().any(|selection| belongs(path, selection))
+            || snapshot.seen.contains(path)
+        {
+            return Err(invalid(
+                "Checkpoint paths overlap or are outside the selection.",
+            ));
+        }
+        let stored = relative(
+            record["stored_path"]
+                .as_str()
+                .ok_or_else(|| invalid("Checkpoint file path is missing."))?,
+        )?;
+        if !stored.split('/').all(windows_name_or_mapping) {
+            return Err(invalid("Unsafe Windows path in checkpoint."));
+        }
         let saved = folder.join(stored);
-        let bytes = record["bytes"].as_u64().ok_or_else(|| invalid("Missing checkpoint size."))?;
-        let expected = record["sha256"].as_str().ok_or_else(|| invalid("Missing checkpoint digest."))?;
-        let Ok(meta) = saved.symlink_metadata() else { continue; };
-        if !meta.is_file() || meta.file_type().is_symlink() || meta.len() != bytes || !saved.canonicalize()?.starts_with(&folder) { continue; }
-        let seconds = record["modified_seconds"].as_i64().ok_or_else(|| invalid("Missing checkpoint timestamp."))?;
-        let nanos = record["modified_nanoseconds"].as_u64().filter(|value| *value < 1_000_000_000).ok_or_else(|| invalid("Invalid checkpoint timestamp."))? as u32;
-        let stamp = Stamp { seconds, nanos, precision: if record["modified_precision"].as_str() == Some("fractional") { "fractional" } else { "seconds" } };
+        let bytes = record["bytes"]
+            .as_u64()
+            .ok_or_else(|| invalid("Missing checkpoint size."))?;
+        let expected = record["sha256"]
+            .as_str()
+            .ok_or_else(|| invalid("Missing checkpoint digest."))?;
+        let Ok(meta) = saved.symlink_metadata() else {
+            continue;
+        };
+        if !meta.is_file()
+            || meta.file_type().is_symlink()
+            || meta.len() != bytes
+            || !saved.canonicalize()?.starts_with(&folder)
+        {
+            continue;
+        }
+        let seconds = record["modified_seconds"]
+            .as_i64()
+            .ok_or_else(|| invalid("Missing checkpoint timestamp."))?;
+        let nanos = record["modified_nanoseconds"]
+            .as_u64()
+            .filter(|value| *value < 1_000_000_000)
+            .ok_or_else(|| invalid("Invalid checkpoint timestamp."))? as u32;
+        let stamp = Stamp {
+            seconds,
+            nanos,
+            precision: if record["modified_precision"].as_str() == Some("fractional") {
+                "fractional"
+            } else {
+                "seconds"
+            },
+        };
         let stored = snapshot.mapped(path);
         let target = snapshot.target(&stored);
         ensure_space(&snapshot.stage, bytes)?;
         fs::create_dir_all(target.parent().expect("staged file parent"))?;
         let mut file = File::create_new(&target)?;
-        let (written, actual) = hash_copy(&mut File::open(saved)?, &mut file, &mut buffer, |size| {
-            connection.check()?;
-            connection.advance(size);
-            Ok(())
-        })?;
+        let (written, actual) =
+            hash_copy(&mut File::open(saved)?, &mut file, &mut buffer, |size| {
+                connection.check()?;
+                connection.advance(size);
+                Ok(())
+            })?;
         if written != bytes || actual != expected {
             drop(file);
             fs::remove_file(&target)?;
             continue;
         }
         snapshot.seen.insert(path.into());
-        snapshot.entries.push(Entry { original: path.into(), stored, bytes, stamp, digest: Some(actual), dates: None });
+        snapshot.entries.push(Entry {
+            original: path.into(),
+            stored,
+            bytes,
+            stamp,
+            digest: Some(actual),
+            dates: None,
+        });
     }
     Ok(())
 }
 
-fn stream_remaining(connection: &mut Transfer<'_>, snapshot: &mut Snapshot, base: &str, root: bool, paths: &[&str]) -> io::Result<()> {
-    let selected = paths.iter().map(|path| quote(&format!("./{path}"))).collect::<Vec<_>>().join(" ");
-    let listing = as_user(&format!("cd {} && find {selected} -print0", quote(base)), root);
-    let remaining = connection.command(&["shell", "-T", &listing], false, |connection, _, output, activity, started| {
-        const INVENTORY_LIMIT: usize = 64 * 1024 * 1024;
-        let mut inventory = Vec::new();
-        let mut chunk = vec![0; BUFFER];
-        loop {
-            connection.check()?;
-            let bytes = output.read(&mut chunk)?;
-            if bytes == 0 { break; }
-            note(activity, started);
-            inventory.extend_from_slice(&chunk[..bytes]);
-            if inventory.len() > INVENTORY_LIMIT { return Err(invalid("Android inventory exceeds the resume limit. Select smaller groups.")); }
-        }
-        remaining_names(&inventory, paths, &snapshot.seen)
-    })?;
-    if remaining.is_empty() { return Ok(()); }
-    let expected = snapshot.seen.len().saturating_add(remaining.iter().filter(|byte| **byte == 0).count());
-    let script = as_user(&format!("tar --null --no-recursion -cf - -C {} -T -", quote(base)), root);
-    connection.command(&["shell", "-T", &script], true, |connection, input, output, activity, started| {
-        std::thread::scope(|threads| {
-            let mut stdin = input.expect("ADB TAR list input pipe");
-            let send = threads.spawn(move || stdin.write_all(&remaining));
-            let result = extract_archive(output, snapshot, paths, |size| {
+fn stream_remaining(
+    connection: &mut Transfer<'_>,
+    snapshot: &mut Snapshot,
+    base: &str,
+    root: bool,
+    paths: &[&str],
+) -> io::Result<()> {
+    let selected = paths
+        .iter()
+        .map(|path| quote(&format!("./{path}")))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let listing = as_user(
+        &format!("cd {} && find {selected} -print0", quote(base)),
+        root,
+    );
+    let remaining = connection.command(
+        &["shell", "-T", &listing],
+        false,
+        |connection, _, output, activity, started| {
+            const INVENTORY_LIMIT: usize = 64 * 1024 * 1024;
+            let mut inventory = Vec::new();
+            let mut chunk = vec![0; BUFFER];
+            loop {
                 connection.check()?;
+                let bytes = output.read(&mut chunk)?;
+                if bytes == 0 {
+                    break;
+                }
                 note(activity, started);
-                connection.advance(size);
+                inventory.extend_from_slice(&chunk[..bytes]);
+                if inventory.len() > INVENTORY_LIMIT {
+                    return Err(invalid(
+                        "Android inventory exceeds the resume limit. Select smaller groups.",
+                    ));
+                }
+            }
+            remaining_names(&inventory, paths, &snapshot.seen)
+        },
+    )?;
+    if remaining.is_empty() {
+        return Ok(());
+    }
+    let expected = snapshot
+        .seen
+        .len()
+        .saturating_add(remaining.iter().filter(|byte| **byte == 0).count());
+    let script = as_user(
+        &format!("tar --null --no-recursion -cf - -C {} -T -", quote(base)),
+        root,
+    );
+    connection.command(
+        &["shell", "-T", &script],
+        true,
+        |connection, input, output, activity, started| {
+            std::thread::scope(|threads| {
+                let mut stdin = input.expect("ADB TAR list input pipe");
+                let send = threads.spawn(move || stdin.write_all(&remaining));
+                let result = extract_archive(output, snapshot, paths, |size| {
+                    connection.check()?;
+                    note(activity, started);
+                    connection.advance(size);
+                    Ok(())
+                });
+                if result.is_err() {
+                    activity.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
+                }
+                let sent = send.join().expect("ADB TAR inventory writer");
+                result.and(sent)?;
+                if snapshot.seen.len() != expected {
+                    return Err(invalid(
+                        "The resumed TAR did not match the Android inventory.",
+                    ));
+                }
                 Ok(())
-            });
-            if result.is_err() { activity.store(u64::MAX, std::sync::atomic::Ordering::Relaxed); }
-            let sent = send.join().expect("ADB TAR inventory writer");
-            result.and(sent)?;
-            if snapshot.seen.len() != expected { return Err(invalid("The resumed TAR did not match the Android inventory.")); }
-            Ok(())
-        })
-    })
+            })
+        },
+    )
 }
 
-fn remaining_names(inventory: &[u8], selected: &[&str], completed: &HashSet<String>) -> io::Result<Vec<u8>> {
+fn remaining_names(
+    inventory: &[u8],
+    selected: &[&str],
+    completed: &HashSet<String>,
+) -> io::Result<Vec<u8>> {
     let inventory = std::str::from_utf8(inventory).map_err(io::Error::other)?;
-    if !inventory.ends_with('\0') { return Err(invalid("Android returned an incomplete inventory.")); }
+    if !inventory.ends_with('\0') {
+        return Err(invalid("Android returned an incomplete inventory."));
+    }
     let mut names = Vec::new();
     for name in inventory.split_terminator('\0') {
-        let path = relative(name.strip_prefix("./").ok_or_else(|| invalid("Android listed an unexpected path."))?)?;
-        if !selected.iter().any(|root| belongs(path, root)) { return Err(invalid("Android listed an item outside the selection.")); }
+        let path = relative(
+            name.strip_prefix("./")
+                .ok_or_else(|| invalid("Android listed an unexpected path."))?,
+        )?;
+        if !selected.iter().any(|root| belongs(path, root)) {
+            return Err(invalid("Android listed an item outside the selection."));
+        }
         if !completed.contains(path) {
             names.extend_from_slice(name.as_bytes());
             names.push(0);
@@ -508,8 +696,7 @@ fn extract_archive(
             .unwrap_or(name)
             .trim_end_matches('/');
         relative(name)?;
-        if !paths.iter().any(|path| belongs(name, path))
-            || !snapshot.seen.insert(name.to_string())
+        if !paths.iter().any(|path| belongs(name, path)) || !snapshot.seen.insert(name.to_string())
         {
             return Err(invalid(
                 "TAR contains a duplicate or an entry outside the selection.",
@@ -522,9 +709,8 @@ fn extract_archive(
                 "Unsupported link or special file: {name}"
             )));
         }
-        let mut stamp = Stamp::seconds(
-            i64::try_from(entry.header().mtime()?).map_err(io::Error::other)?,
-        );
+        let mut stamp =
+            Stamp::seconds(i64::try_from(entry.header().mtime()?).map_err(io::Error::other)?);
         if let Some(extensions) = entry.pax_extensions()? {
             for extension in extensions {
                 let extension = extension?;
@@ -543,8 +729,7 @@ fn extract_archive(
             ensure_space(&snapshot.stage, bytes)?;
             fs::create_dir_all(target.parent().expect("staged file parent"))?;
             let mut file = File::create_new(&target)?;
-            let (written, digest) =
-                hash_copy(&mut entry, &mut file, &mut buffer, &mut advance)?;
+            let (written, digest) = hash_copy(&mut entry, &mut file, &mut buffer, &mut advance)?;
             if written != bytes {
                 return Err(invalid("TAR entry ended before the declared size."));
             }
@@ -645,7 +830,9 @@ fn complete(
             }
             if source {
                 let path = quote(&format!("{base}/{}", entry.original));
-                source_checks.push_str(&format!("p={path}; [ ! -L \"$p\" ] && [ -f \"$p\" ] || exit 1; "));
+                source_checks.push_str(&format!(
+                    "p={path}; [ ! -L \"$p\" ] && [ -f \"$p\" ] || exit 1; "
+                ));
                 source_checks.push_str(&format!("h=$(sha256sum < \"$p\") && [ \"${{h%% *}}\" = {expected} ] || {{ echo \"Source hash differs: $p\" >&2; exit 1; }}; "));
             }
         }
@@ -653,16 +840,32 @@ fn complete(
         let kind = if entry.digest.is_some() { "-f" } else { "-d" };
         source_checks.push_str(&format!("p={path}; [ ! -L \"$p\" ] && [ {kind} \"$p\" ] && stat -c '%s %Y %y' \"$p\" || {{ echo \"Source changed or became inaccessible: $p\" >&2; exit 1; }}; "));
         if source_checks.len() >= 3500 {
-            collect_times(connection, root, &source_checks, &mut snapshot.entries[start..=index])?;
+            collect_times(
+                connection,
+                root,
+                &source_checks,
+                &mut snapshot.entries[start..=index],
+            )?;
             start = index + 1;
             source_checks.clear();
         }
     }
     if !source_checks.is_empty() {
-        collect_times(connection, root, &source_checks, &mut snapshot.entries[start..])?;
+        collect_times(
+            connection,
+            root,
+            &source_checks,
+            &mut snapshot.entries[start..],
+        )?;
     }
-    for entry in snapshot.entries.iter().filter(|entry| entry.digest.is_some()) {
-        let file = File::options().write(true).open(directory.join(&entry.stored))?;
+    for entry in snapshot
+        .entries
+        .iter()
+        .filter(|entry| entry.digest.is_some())
+    {
+        let file = File::options()
+            .write(true)
+            .open(directory.join(&entry.stored))?;
         entry.stamp.apply(&file)?;
     }
     let mut directories = snapshot
@@ -688,20 +891,39 @@ fn complete(
     connection.check()
 }
 
-fn collect_times(connection: &mut Transfer<'_>, root: bool, script: &str, entries: &mut [Entry]) -> io::Result<()> {
+fn collect_times(
+    connection: &mut Transfer<'_>,
+    root: bool,
+    script: &str,
+    entries: &mut [Entry],
+) -> io::Result<()> {
     let response = connection.shell(&as_user(script, root))?;
     let response = std::str::from_utf8(&response).map_err(io::Error::other)?;
     let mut lines = response.lines();
     for entry in entries {
-        let (bytes, stamp) = Stamp::android_stat(lines.next().ok_or_else(|| invalid("Android returned incomplete metadata."))?)?;
-        if entry.stamp.seconds != stamp.seconds || (entry.digest.is_some() && entry.bytes != bytes)
-            || (entry.stamp.precision == "fractional" && stamp.precision == "fractional" && entry.stamp.nanos != stamp.nanos)
+        let (bytes, stamp) = Stamp::android_stat(
+            lines
+                .next()
+                .ok_or_else(|| invalid("Android returned incomplete metadata."))?,
+        )?;
+        if entry.stamp.seconds != stamp.seconds
+            || (entry.digest.is_some() && entry.bytes != bytes)
+            || (entry.stamp.precision == "fractional"
+                && stamp.precision == "fractional"
+                && entry.stamp.nanos != stamp.nanos)
         {
-            return Err(io::Error::other(format!("Source changed during backup: {}", entry.original)));
+            return Err(io::Error::other(format!(
+                "Source changed during backup: {}",
+                entry.original
+            )));
         }
-        if stamp.precision == "fractional" { entry.stamp = stamp; }
+        if stamp.precision == "fractional" {
+            entry.stamp = stamp;
+        }
     }
-    if lines.next().is_some() { return Err(invalid("Android returned unexpected metadata.")); }
+    if lines.next().is_some() {
+        return Err(invalid("Android returned unexpected metadata."));
+    }
     Ok(())
 }
 
@@ -715,15 +937,37 @@ fn ensure_space(path: &Path, bytes: u64) -> io::Result<()> {
 }
 
 fn collect_media_dates(connection: &mut Transfer<'_>, entries: &mut [Entry]) -> io::Result<()> {
-    let media = ["jpg", "jpeg", "png", "heic", "heif", "webp", "dng", "gif", "mp4", "mov", "mkv", "3gp", "webm", "avi", "mp3", "m4a", "wav", "flac"];
-    let pending = entries.iter().enumerate().filter(|(_, entry)| {
-        entry.digest.is_some() && !entry.original.contains(['\r', '\n'])
-            && entry.original.rsplit_once('.').is_some_and(|(_, ext)| media.iter().any(|item| ext.eq_ignore_ascii_case(item)))
-    }).map(|(index, entry)| (format!("{SHARED}/{}", entry.original), index)).collect::<Vec<_>>();
+    let media = [
+        "jpg", "jpeg", "png", "heic", "heif", "webp", "dng", "gif", "mp4", "mov", "mkv", "3gp",
+        "webm", "avi", "mp3", "m4a", "wav", "flac",
+    ];
+    let pending = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            entry.digest.is_some()
+                && !entry.original.contains(['\r', '\n'])
+                && entry
+                    .original
+                    .rsplit_once('.')
+                    .is_some_and(|(_, ext)| media.iter().any(|item| ext.eq_ignore_ascii_case(item)))
+        })
+        .map(|(index, entry)| (format!("{SHARED}/{}", entry.original), index))
+        .collect::<Vec<_>>();
     for group in pending.chunks(24) {
         connection.check()?;
-        let where_clause = format!("_data IN ({})", group.iter().map(|(path, _)| format!("'{}'", path.replace('\'', "''"))).collect::<Vec<_>>().join(","));
-        let query = format!("content query --uri content://media/external_primary/file --projection _data:datetaken:date_modified:date_added --where {}", quote(&where_clause));
+        let where_clause = format!(
+            "_data IN ({})",
+            group
+                .iter()
+                .map(|(path, _)| format!("'{}'", path.replace('\'', "''")))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let query = format!(
+            "content query --uri content://media/external_primary/file --projection _data:datetaken:date_modified:date_added --where {}",
+            quote(&where_clause)
+        );
         let Ok(output) = connection.shell(&query) else {
             connection.check()?;
             break;
@@ -764,8 +1008,12 @@ mod tests {
 
     impl TestFolder {
         fn new() -> Self {
-            let id = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-            let path = std::env::temp_dir().join(format!("fenrir-transfer-test-{}-{id}", std::process::id()));
+            let id = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir()
+                .join(format!("fenrir-transfer-test-{}-{id}", std::process::id()));
             fs::create_dir(&path).unwrap();
             Self(path)
         }
@@ -777,7 +1025,12 @@ mod tests {
         }
     }
 
-    fn fixture_entry(tar: &mut tar::Builder<Vec<u8>>, name: &str, kind: tar::EntryType, bytes: &[u8]) {
+    fn fixture_entry(
+        tar: &mut tar::Builder<Vec<u8>>,
+        name: &str,
+        kind: tar::EntryType,
+        bytes: &[u8],
+    ) {
         let mut header = tar::Header::new_gnu();
         header.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());
         header.set_entry_type(kind);
@@ -792,20 +1045,49 @@ mod tests {
         let working = TestFolder::new();
         let (mut snapshot, final_path) = Snapshot::allocate(&working.0, "fixture".into()).unwrap();
         let mut tar = tar::Builder::new(Vec::new());
-        for name in ["./DCIM/", "./DCIM/empty/"] { fixture_entry(&mut tar, name, tar::EntryType::Directory, b""); }
-        for name in ["./DCIM/.hidden", "./DCIM/照片.jpg", "./DCIM/Case", "./DCIM/case", "./DCIM/CON", "./DCIM/a\\b"] {
+        for name in ["./DCIM/", "./DCIM/empty/"] {
+            fixture_entry(&mut tar, name, tar::EntryType::Directory, b"");
+        }
+        for name in [
+            "./DCIM/.hidden",
+            "./DCIM/照片.jpg",
+            "./DCIM/Case",
+            "./DCIM/case",
+            "./DCIM/CON",
+            "./DCIM/a\\b",
+        ] {
             fixture_entry(&mut tar, name, tar::EntryType::Regular, b"fixture\0bytes");
         }
-        for i in 0..2048 { fixture_entry(&mut tar, &format!("./DCIM/{i}.bin"), tar::EntryType::Regular, b"ok"); }
+        for i in 0..2048 {
+            fixture_entry(
+                &mut tar,
+                &format!("./DCIM/{i}.bin"),
+                tar::EntryType::Regular,
+                b"ok",
+            );
+        }
         let bytes = tar.into_inner().unwrap();
         extract_archive(bytes.as_slice(), &mut snapshot, &["DCIM"], |_| Ok(())).unwrap();
         assert_eq!(snapshot.entries.len(), 2056);
         assert!(snapshot.stage.join("files/DCIM/empty").is_dir());
-        assert!(snapshot.entries.iter().any(|entry| entry.original == "DCIM/a\\b" && entry.stored.contains("~fenrir~")));
-        assert!(snapshot.entries.iter().any(|entry| entry.original == "DCIM/case" && entry.stored.contains("~fenrir~")));
+        assert!(
+            snapshot
+                .entries
+                .iter()
+                .any(|entry| entry.original == "DCIM/a\\b" && entry.stored.contains("~fenrir~"))
+        );
+        assert!(
+            snapshot
+                .entries
+                .iter()
+                .any(|entry| entry.original == "DCIM/case" && entry.stored.contains("~fenrir~"))
+        );
         let file = snapshot.stage.join("files/DCIM/照片.jpg");
         assert_eq!(fs::read(&file).unwrap(), b"fixture\0bytes");
-        assert_eq!(fs::metadata(file).unwrap().modified().unwrap(), UNIX_EPOCH + Duration::from_secs(1_735_689_600));
+        assert_eq!(
+            fs::metadata(file).unwrap().modified().unwrap(),
+            UNIX_EPOCH + Duration::from_secs(1_735_689_600)
+        );
         assert!(!final_path.exists());
     }
 
@@ -818,16 +1100,25 @@ mod tests {
             ("./DCIM/image", tar::EntryType::Regular, true, false),
             ("./DCIM/image", tar::EntryType::Regular, false, true),
         ] {
-            let case = working.0.join(format!("case-{kind:?}-{truncate}-{cancel}-{}", if name.contains("..") { 1 } else { 0 }));
+            let case = working.0.join(format!(
+                "case-{kind:?}-{truncate}-{cancel}-{}",
+                if name.contains("..") { 1 } else { 0 }
+            ));
             fs::create_dir(&case).unwrap();
             let (mut snapshot, final_path) = Snapshot::allocate(&case, "fixture".into()).unwrap();
             let mut tar = tar::Builder::new(Vec::new());
             fixture_entry(&mut tar, "DCIM/", tar::EntryType::Directory, b"");
             fixture_entry(&mut tar, name, kind, &[1; 1024]);
             let mut bytes = tar.into_inner().unwrap();
-            if truncate { bytes.truncate(1280); }
+            if truncate {
+                bytes.truncate(1280);
+            }
             let result = extract_archive(bytes.as_slice(), &mut snapshot, &["DCIM"], |_| {
-                if cancel { Err(io::Error::new(io::ErrorKind::Interrupted, "test cancel")) } else { Ok(()) }
+                if cancel {
+                    Err(io::Error::new(io::ErrorKind::Interrupted, "test cancel"))
+                } else {
+                    Ok(())
+                }
             });
             assert!(result.is_err());
             assert!(!final_path.exists());
@@ -864,7 +1155,8 @@ mod tests {
     #[test]
     fn a_resume_inventory_excludes_only_known_files() {
         let done = HashSet::from(["DCIM/a.zip".into()]);
-        let remaining = remaining_names(b"./DCIM\0./DCIM/a.zip\0./DCIM/b\nfile\0", &["DCIM"], &done).unwrap();
+        let remaining =
+            remaining_names(b"./DCIM\0./DCIM/a.zip\0./DCIM/b\nfile\0", &["DCIM"], &done).unwrap();
         assert_eq!(remaining, b"./DCIM\0./DCIM/b\nfile\0");
         assert!(remaining_names(b"./DCIM\0./elsewhere\0", &["DCIM"], &done).is_err());
         assert!(remaining_names(b"./DCIM/partial", &["DCIM"], &done).is_err());
@@ -883,8 +1175,12 @@ mod tests {
 
     #[test]
     fn android_stat_distinguishes_fractional_and_second_precision() {
-        let (bytes, stamp) = Stamp::android_stat("12 101 1970-01-01 00:01:41.123456789 +0000").unwrap();
-        assert_eq!((bytes, stamp.seconds, stamp.nanos, stamp.precision), (12, 101, 123_456_789, "fractional"));
+        let (bytes, stamp) =
+            Stamp::android_stat("12 101 1970-01-01 00:01:41.123456789 +0000").unwrap();
+        assert_eq!(
+            (bytes, stamp.seconds, stamp.nanos, stamp.precision),
+            (12, 101, 123_456_789, "fractional")
+        );
         let (_, stamp) = Stamp::android_stat("12 101 1970-01-01 00:01:41 +0000").unwrap();
         assert_eq!(stamp.precision, "seconds");
     }

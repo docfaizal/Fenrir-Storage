@@ -108,21 +108,11 @@ jobs:
       - name: Resolve locked Cargo dependencies
         if: needs.plan.outputs.rust == 'true'
         working-directory: desktop/native
-        run: |
-          cargo fetch --locked --target $env:RUST_TARGET
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        run: cargo fetch --locked --target $env:RUST_TARGET
       - name: Check Rust formatting
-        id: rust-format
-        continue-on-error: true
         if: needs.plan.outputs.rust == 'true'
         working-directory: desktop/native
-        run: |
-          cargo fmt --all -- --check
-          if ($LASTEXITCODE -ne 0) {
-            cargo fmt --all
-            Compress-Archive -Path src -DestinationPath "$env:RUNNER_TEMP/reports/formatted.zip"
-            exit 1
-          }
+        run: cargo fmt --all -- --check
       - name: Run Clippy
         if: needs.plan.outputs.rust == 'true'
         working-directory: desktop/native
@@ -145,9 +135,6 @@ jobs:
           Copy-Item "target/$env:RUST_TARGET/$targetProfile/$env:WINDOWS_BINARY" "$portable/Fenrir.exe"
           Copy-Item "../../LICENSE" $portable
           ../../.github/scripts/Write-DesktopNotices.ps1 -Target $env:RUST_TARGET -Destination "$portable/THIRD-PARTY-NOTICES.txt"
-      - name: Require committed Rust formatting
-        if: steps.rust-format.outcome == 'failure'
-        run: exit 1
       - name: Record portable build provenance
         if: needs.plan.outputs.rust == 'true'
         run: |
