@@ -84,6 +84,8 @@ jobs:
       - name: Prepare build reports
         run: |
           New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/reports" | Out-Null
+          $cargoProfile = if ($env:BUILD_MODE -eq 'release') { 'release' } else { 'dev' }
+          "BUILD_CARGO_PROFILE=$cargoProfile" >> $env:GITHUB_ENV
           @("commit=$env:GITHUB_SHA", "profile=$env:BUILD_MODE", "target=$env:RUST_TARGET") |
             Set-Content "$env:RUNNER_TEMP/reports/build.txt"
       - name: Install pinned Rust
@@ -115,23 +117,20 @@ jobs:
         if: needs.plan.outputs.rust == 'true'
         working-directory: desktop/native
         run: |
-          $profile = if ($env:BUILD_MODE -eq 'release') { @('--release') } else { @() }
-          cargo clippy --locked --offline --target $env:RUST_TARGET --all-targets @profile -- -D warnings
+          cargo clippy --locked --offline --target $env:RUST_TARGET --all-targets --profile $env:BUILD_CARGO_PROFILE -- -D warnings
       - name: Test Rust
         if: needs.plan.outputs.rust == 'true'
         working-directory: desktop/native
         run: |
-          $profile = if ($env:BUILD_MODE -eq 'release') { @('--release') } else { @() }
-          cargo test --locked --offline --target $env:RUST_TARGET @profile 2>&1 |
+          cargo test --locked --offline --target $env:RUST_TARGET --profile $env:BUILD_CARGO_PROFILE 2>&1 |
             Tee-Object "$env:RUNNER_TEMP/reports/rust-tests.txt"
       - name: Build and stage native executable
         if: needs.plan.outputs.rust == 'true'
         working-directory: desktop/native
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          $profile = if ($env:BUILD_MODE -eq 'release') { @('--release') } else { @() }
           $targetProfile = if ($env:BUILD_MODE -eq 'release') { 'release' } else { 'debug' }
-          cargo build --locked --offline --target $env:RUST_TARGET @profile
+          cargo build --locked --offline --target $env:RUST_TARGET --profile $env:BUILD_CARGO_PROFILE
           $portable = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/portable"
           Copy-Item "target/$env:RUST_TARGET/$targetProfile/$env:WINDOWS_BINARY" $portable
           Copy-Item "../../LICENSE" $portable
