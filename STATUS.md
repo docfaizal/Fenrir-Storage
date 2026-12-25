@@ -3,10 +3,20 @@
 ## Transfer engine and Fenrir Doctor
 
 - The native Windows transfer controls support uncompressed TAR and single-file Direct ADB. Backups publish verified snapshots and retain interrupted work with an `.incomplete` suffix. A retry can reuse locally verified checkpoint bytes and checks the Android source before publishing. Manifest-backed restores recover original names from Windows mappings and can resume by skipping matching Android files. Read-only root backup is optional. Restores use Android-managed shared storage.
-- Android build [b0aa659](https://github.com/docfaizal/Fenrir-Storage/commit/b0aa65923e9a1fec01ee75754d67c73d0ed1753a) passed 10 hosted tests, lint and packaging in both [signed debug](https://github.com/docfaizal/Fenrir-Storage/actions/runs/51790490097) and [unsigned R8 release](https://github.com/docfaizal/Fenrir-Storage/actions/runs/51790493669) modes with strict Gradle locking. The initial Compose dependency trial exhausted the hosted Gradle heap during dexing. A 3 GiB heap resolved the failure.
-- The exact APKs were downloaded under `Artifacts/Android/Fenrir-Storage/b0aa65923e9a1fec01ee75754d67c73d0ed1753a` in run directories `51790490097-1` and `51790493669-1`. The debug APK is 25,323,948 bytes (`60a15afede0c92e299a1cc53c8c058b850d168676699823532a95174f8930830`). The unsigned release APK is 2,112,548 bytes (`91aeb148e7386c26e9a231a0e10d81a51795e746bcf0170f6f99064c18b1f405`). The release digest matches its hosted checksum. Hosted debug signing uses the runner’s debug identity.
-- [Windows run 51788943692](https://github.com/docfaizal/Fenrir-Storage/actions/runs/51788943692) passed Clippy, tests and packaging on the hosted formatted source. The formatting gate rejected that run because the alignment was not committed. Later validation is required for the additional metadata and safety changes.
-- Physical-device transfer, Photo Picker and timing measurements remain pending. Follow the isolated test procedure in [README.md](README.md). Keep the rebuild branch separate from `main` pending that validation.
+- Build [a196070](https://github.com/docfaizal/Fenrir-Storage/commit/a1960701b8bfa56c4131905a77fa2f05e8b95a05) passed rustfmt, Clippy, 38 tests and packaging in both Windows profiles. Both Android profiles passed 10 tests, lint and packaging with strict Gradle locking. Development Android signature verification and unsigned release verification passed. Initial Windows runs caught compilation and formatting defects. An early Android Compose build exhausted the Gradle heap during dexing, which passed after increasing the hosted JVM heap to 3 GiB. Both existing workflow files are restored to their prior contents.
+- The optimized Windows hosted test measured 4.08 ms, 5.01 ms and 4.99 ms as median times to copy and hash an 8 MiB in-memory fixture at 64 KiB, 256 KiB and 1 MiB buffer sizes. These are fixture measurements. The 95% physical ADB throughput target remains unmeasured.
+- Physical-device transfer, connection behavior, Photo Picker, timestamps and scoped repairs remain pending. Follow the isolated test procedure in [README.md](README.md). Direct ADB accepts one regular file, resumed TAR requires Android’s NUL-separated file-list support, and hosted debug APKs use the runner’s debug signing identity. Keep the rebuild branch separate from `main` pending device validation.
+
+### Latest downloaded builds
+
+All four outputs use commit `a1960701b8bfa56c4131905a77fa2f05e8b95a05`. The collector stored them under `Artifacts/Windows/Fenrir-Storage` and `Artifacts/Android/Fenrir-Storage`, followed by the full commit and run ID with `-1` for the first attempt. The parallel `Artifacts/Logs/Fenrir-Storage` directories contain the essential tests and locally verified binary digests. Both release packages also include hosted `SHA256SUMS.txt` files verified against the downloads.
+
+| Build | Hosted run | Binary bytes | Package bytes extracted | Binary SHA-256 |
+| --- | --- | ---: | ---: | --- |
+| Windows development | [51791197518](https://github.com/docfaizal/Fenrir-Storage/actions/runs/51791197518) | 12,804,608 | 13,924,352 | `be4269d55ffa3f06c941a139950fe80501b5bd4b0e54a2f3895825b4d836da73` |
+| Windows optimized release | [51791227860](https://github.com/docfaizal/Fenrir-Storage/actions/runs/51791227860) | 6,340,096 | 7,460,157 | `82687f0017fcbd7f3df05e2cf8420933688cbb0b3eeacc124e44ba44e74bbc0a` |
+| Android debug signed | [51791227818](https://github.com/docfaizal/Fenrir-Storage/actions/runs/51791227818) | 25,323,948 | 25,325,103 | `ba05c2325ac3f5944aa0fb2c0b93e8b276bf2cd5b523bba6149d4662897292dd` |
+| Android optimized release unsigned | [51791227822](https://github.com/docfaizal/Fenrir-Storage/actions/runs/51791227822) | 2,112,548 | 2,113,812 | `32f6ad463f07564b014d59aedae8a7ec5cf8dedbf6a6c47655c34b601dad6ff5` |
 
 ## Dual-pane Windows refinement
 
