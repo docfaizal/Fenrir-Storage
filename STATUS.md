@@ -1,5 +1,12 @@
 # Fenrir Storage status
 
+## Transfer engine and Fenrir Doctor
+
+- The native Windows transfer controls support uncompressed TAR and single-file Direct ADB. Backups publish verified snapshots and retain interrupted work with an `.incomplete` suffix. Manifest-backed restores recover original names from Windows mappings and can resume by skipping matching Android files. Read-only root backup is optional. Restores use Android-managed shared storage.
+- The [Fenrir Doctor debug build](https://github.com/docfaizal/Fenrir-Storage/actions/runs/51788992960) passed hosted unit tests, lint, build and debug signature verification. It introduces the AMOLED Compose diagnostics screen, scoped MediaStore checks, scanner callback verification, manifest and timestamp checks, optional read-only root inspection and reversible selected-item changes. The original Compose dependency trial exhausted the hosted Gradle heap during dexing. A 3 GiB heap resolved that failure.
+- [Windows run 51788943692](https://github.com/docfaizal/Fenrir-Storage/actions/runs/51788943692) passed Clippy, tests and packaging on the hosted formatted source. The formatting gate rejected that run because the alignment was not committed. Later validation is required for the additional metadata and safety changes.
+- Physical-device transfer, Photo Picker and timing measurements remain pending. Follow the isolated test procedure in [README.md](README.md). Keep the rebuild branch separate from `main` pending that validation.
+
 ## Dual-pane Windows refinement
 
 - Android and Windows now stay visible side by side with independent scrolling. Both trees support lazy expansion, session caching, breadcrumb and keyboard navigation, and separate recursive selections with mixed parent checkboxes. Windows can browse drives, show available space and open the native folder picker. History and Settings are in the toolbar. Backup and Restore remain disabled pending transfer execution.
@@ -32,4 +39,4 @@
 ## Next
 
 - Follow the [Windows and physical-device checks](README.md). With the phone disconnected, drag the divider in both directions and scroll each pane separately. With an authorized device connected, verify the friendly name and raw model, compare transport against the actual connection, open and reopen a small test folder, and confirm listings refresh after reconnect. Use the History listing timings to compare the first and cached expansion.
-- Port transfer execution, cancellation, verification and persisted run history in a later milestone. Use the legacy transfer logic and tests as references.
+- Validate the new transfer and diagnostic paths on authorized isolated fixtures before considering a merge. Incomplete Windows backups can be inspected and retried as a fresh snapshot. Restore recovery retains matching files already published on Android.

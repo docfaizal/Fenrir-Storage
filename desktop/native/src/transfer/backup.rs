@@ -98,6 +98,7 @@ struct Entry {
     bytes: u64,
     stamp: Stamp,
     digest: Option<String>,
+    dates: Option<[Option<i64>; 3]>,
 }
 
 struct Snapshot {
@@ -176,7 +177,11 @@ impl Snapshot {
                     "modified_seconds": entry.stamp.seconds,
                     "modified_nanoseconds": entry.stamp.nanos,
                     "modified_precision": entry.stamp.precision,
-                    "media_store_dates": null,
+                "media_store_dates": entry.dates.map(|[taken, modified, added]| json!({
+                    "date_taken_millis": taken,
+                    "date_modified_seconds": modified,
+                    "date_added_seconds": added,
+                })),
                 })).collect::<Vec<_>>(),
             }),
         )?;
@@ -296,6 +301,8 @@ pub(super) fn run(
             Method::Auto => unreachable!(),
         }
         complete(connection, &mut snapshot, base, root, verify_source)?;
+        connection.phase("Reading available media dates", None);
+        collect_media_dates(connection, &mut snapshot.entries)?;
         snapshot.manifest(method, true, verify_source)?;
         fs::rename(&snapshot.stage, &completed)?;
         Ok(format!("Backup verified · {}", completed.display()))
@@ -404,6 +411,7 @@ fn extract_archive(
             bytes,
             stamp,
             digest,
+            dates: None,
         });
     }
     io::copy(&mut archive.into_inner(), &mut io::sink())?;
@@ -453,6 +461,7 @@ fn direct(
         bytes,
         stamp,
         digest: Some(digest),
+        dates: None,
     });
     Ok(())
 }
@@ -559,9 +568,51 @@ fn ensure_space(path: &Path, bytes: u64) -> io::Result<()> {
     Ok(())
 }
 
+fn collect_media_dates(connection: &mut Transfer<'_>, entries: &mut [Entry]) -> io::Result<()> {
+    let media = ["jpg", "jpeg", "png", "heic", "heif", "webp", "dng", "gif", "mp4", "mov", "mkv", "3gp", "webm", "avi", "mp3", "m4a", "wav", "flac"];
+    let pending = entries.iter().enumerate().filter(|(_, entry)| {
+        entry.digest.is_some() && !entry.original.contains(['\r', '\n'])
+            && entry.original.rsplit_once('.').is_some_and(|(_, ext)| media.iter().any(|item| ext.eq_ignore_ascii_case(item)))
+    }).map(|(index, entry)| (format!("{SHARED}/{}", entry.original), index)).collect::<Vec<_>>();
+    for group in pending.chunks(24) {
+        connection.check()?;
+        let where_clause = format!("_data IN ({})", group.iter().map(|(path, _)| format!("'{}'", path.replace('\'', "''"))).collect::<Vec<_>>().join(","));
+        let query = format!("content query --uri content://media/external_primary/file --projection _data:datetaken:date_modified:date_added --where {}", quote(&where_clause));
+        let Ok(output) = connection.shell(&query) else {
+            connection.check()?;
+            break;
+        };
+        for line in String::from_utf8_lossy(&output).lines() {
+            if let Some((path, dates)) = parse_media_row(line)
+                && let Some((_, index)) = group.iter().find(|(requested, _)| requested == path)
+            {
+                entries[*index].dates = Some(dates);
+            }
+        }
+    }
+    connection.check()
+}
+
+fn parse_media_row(line: &str) -> Option<(&str, [Option<i64>; 3])> {
+    let (_, values) = line.strip_prefix("Row: ")?.split_once(" _data=")?;
+    let (values, added) = values.rsplit_once(", date_added=")?;
+    let (values, modified) = values.rsplit_once(", date_modified=")?;
+    let (path, taken) = values.rsplit_once(", datetaken=")?;
+    let positive = |value: &str| value.parse::<i64>().ok().filter(|number| *number > 0);
+    Some((path, [positive(taken), positive(modified), positive(added)]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_dates_handle_commas_in_filenames_and_unavailable_fields() {
+        let (path, dates) = parse_media_row("Row: 1 _data=/storage/emulated/0/DCIM/a, b.jpg, datetaken=1000, date_modified=2, date_added=NULL").unwrap();
+        assert_eq!(path, "/storage/emulated/0/DCIM/a, b.jpg");
+        assert_eq!(dates, [Some(1000), Some(2), None]);
+        assert!(parse_media_row("No result found.").is_none());
+    }
 
     struct TestFolder(PathBuf);
 

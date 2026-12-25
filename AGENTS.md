@@ -32,5 +32,5 @@
 ## Native desktop milestone
 
 - Fenrir Desktop uses Rust, eframe and the Windows folder dialog. Preserve the single native executable and the read-only startup probes and folder browsing. Keep ADB and filesystem calls off the UI thread.
-- Legacy Python transfer code, tests and prior build measurements are on `legacy/python-desktop`. Reuse their format and safety decisions when implementing the native transfer engine in a later milestone. The current Backup and Restore buttons stay disabled.
+- The dual-pane transfer controls use the Rust engine under `desktop/native/src/transfer`. Keep root-assisted operations read-only. Restore to Android-managed shared storage with explicit conflict handling and staged verification. Legacy Python transfer code, tests and prior measurements remain on `legacy/python-desktop`.
 - Resolve adb.exe through an explicit `FENRIR_ADB`, official Platform Tools beside Fenrir.exe, or PATH. Use explicit device serial arguments. Verify `su -c id` output for UID 0 and recheck read capabilities when a selected transport changes. Latch denied or timed-out root probes for the session. Avoid settings changes and unauthorized device access.

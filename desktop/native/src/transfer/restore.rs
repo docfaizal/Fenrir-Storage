@@ -529,7 +529,7 @@ fn set_name(
     tar: &mut tar::Builder<impl Write>,
     header: &mut tar::Header,
     name: &str,
-) -> io::Result<usize> {
+) -> io::Result<()> {
     if name.len() < 100 {
         header.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());
     } else {
@@ -600,7 +600,7 @@ fn verify_and_publish(
     stage: &str,
     destination: &str,
     conflict: Conflict,
-) -> io::Result<()> {
+) -> io::Result<usize> {
     let mut commands = String::new();
     for item in plan.iter().filter(|item| !item.directory && !item.skip) {
         let source = quote(&format!("{stage}/{}", item.name));

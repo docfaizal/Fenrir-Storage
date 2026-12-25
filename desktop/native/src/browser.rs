@@ -590,10 +590,20 @@ fn legacy_manifest(path: &Path, archive: &str) -> io::Result<(String, u64, u64)>
 // Read only the chosen backup set. Archive payloads and file hashes remain untouched.
 pub fn legacy_catalog(root: &Path) -> io::Result<(Vec<Entry<PathBuf>>, Vec<Record>)> {
     let mut paths = Vec::new();
+    let mut records = Vec::new();
+    if let Some(record) = native_record(root)? {
+        records.push(record);
+    }
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let path = entry.path();
         let metadata = fs::symlink_metadata(&path)?;
+        if metadata.is_dir() && !is_link(&metadata)
+            && entry.file_name().to_str().is_some_and(|name| name.starts_with("Fenrir-"))
+            && let Some(record) = native_record(&path)?
+        {
+            records.push(record);
+        }
         if metadata.is_file()
             && !is_link(&metadata)
             && let Some(name) = entry.file_name().to_str()
@@ -613,7 +623,6 @@ pub fn legacy_catalog(root: &Path) -> io::Result<(Vec<Entry<PathBuf>>, Vec<Recor
     paths.sort_unstable_by(|left, right| left.0.cmp(&right.0));
     let mut seen = HashSet::new();
     let mut folders = Vec::new();
-    let mut records = Vec::new();
     for (name, path, _) in &paths {
         let Some(archive) = name.strip_suffix(".json") else {
             continue;
@@ -678,6 +687,32 @@ pub fn legacy_catalog(root: &Path) -> io::Result<(Vec<Entry<PathBuf>>, Vec<Recor
     }
     folders.sort_unstable_by(|left, right| left.label.cmp(&right.label));
     Ok((folders, records))
+}
+
+fn native_record(folder: &Path) -> io::Result<Option<Record>> {
+    let Some(name) = folder.file_name().and_then(|name| name.to_str()) else { return Ok(None); };
+    if !name.starts_with("Fenrir-") { return Ok(None); }
+    let manifest = folder.join("fenrir-manifest.json");
+    let pending = name.ends_with(".incomplete");
+    let data = match manifest.symlink_metadata() {
+        Ok(metadata) if metadata.is_file() && !is_link(&metadata) && metadata.len() <= 64 * 1024 * 1024 => {
+            serde_json::from_reader::<_, serde_json::Value>(io::BufReader::new(File::open(manifest)?)).ok()
+        }
+        Ok(_) => None,
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !pending => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    let complete = !pending && data.as_ref().is_some_and(|json| {
+        json["version"].as_u64() == Some(1) && json["status"].as_str() == Some("complete")
+            && json["destination_verified"].as_bool() == Some(true)
+    });
+    Ok(Some(Record {
+        name: name.into(),
+        state: if complete { RecordState::Completed } else if pending { RecordState::Interrupted } else { RecordState::Failed },
+        verification: if complete { "Verified during backup" } else { "Unverified" },
+        detail: "Fenrir native backup snapshot. History reads the manifest without recomputing file hashes.",
+    }))
 }
 
 #[cfg(test)]

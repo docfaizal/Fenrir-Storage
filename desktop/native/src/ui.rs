@@ -313,7 +313,7 @@ impl Fenrir {
                     match result {
                         Ok(records) => {
                             self.history_notice = if records.is_empty() {
-                                "No legacy backup records in this directory.".into()
+                                "No Fenrir backup records in this directory.".into()
                             } else {
                                 path.display().to_string()
                             };
