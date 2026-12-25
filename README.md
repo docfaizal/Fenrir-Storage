@@ -2,6 +2,8 @@
 
 Fenrir Desktop is a native Rust and egui application for selective Android backup and restore. Fenrir Doctor is a separate Kotlin app for checking a restored folder on Android.
 
+Start with the [project handoff](handoff.md) for reusable components, current verification, and artifact locations. The user has paused app development while deciding what to carry forward.
+
 ## Try the Windows browser
 
 1. Download and extract the [Fenrir Desktop Windows x64 prerelease](https://github.com/docfaizal/Fenrir-Storage/releases/tag/fenrir-desktop-v0.3.0). For phone testing, use the official [ADB Platform Tools](https://developer.android.com/tools/releases/platform-tools) on PATH, set `FENRIR_ADB` to the full path to `adb.exe`, or place the official `platform-tools` folder beside `Fenrir.exe`.

@@ -1,5 +1,11 @@
 # Fenrir Storage status
 
+## Current handoff
+
+- The user reported that Windows transfer speed and the Android app did not meet expectations. Development is paused while they choose components to reuse. [handoff.md](handoff.md) records the reusable source, validation limits, and working-environment requirements.
+- The latest optimized Windows reference is `1d6253a`. The [release-mode build](https://github.com/docfaizal/Fenrir-Storage/actions/runs/51834523028) and [development build](https://github.com/docfaizal/Fenrir-Storage/actions/runs/51834523008) each passed 40 tests. They include the Windows ADB TAR transport and restore control-response fixes. The full optimized GUI restore test and physical throughput benchmark remain pending.
+- Older local packages, redundant builds and temporary formatting copies were recycled. The latest optimized Windows package and essential logs remain under `Artifacts`. The prior public prereleases and historical commit/run references below remain available as provenance. Older listed local download paths may no longer exist.
+
 ## Fenrir Desktop Windows prerelease
 
 - [Fenrir Desktop 0.3.0 for Windows](https://github.com/docfaizal/Fenrir-Storage/releases/tag/fenrir-desktop-v0.3.0) contains the optimized x64 portable build from `a1960701b8bfa56c4131905a77fa2f05e8b95a05`. The ZIP is 2,982,903 bytes and its SHA-256 is `1ff045ef2ded5ef0201b0993bd255029fdab90f989b70e0f9ec6114907319f7a`. Its five files match the [validated Windows artifact](https://github.com/docfaizal/Fenrir-Storage/actions/runs/51791227860).
@@ -18,7 +24,7 @@
 - The optimized Windows hosted test measured 4.08 ms, 5.01 ms and 4.99 ms as median times to copy and hash an 8 MiB in-memory fixture at 64 KiB, 256 KiB and 1 MiB buffer sizes. These are fixture measurements. The 95% physical ADB throughput target remains unmeasured.
 - Physical-device transfer, connection behavior, Photo Picker, timestamps and scoped repairs remain pending. Follow the isolated test procedure in [README.md](README.md). Direct ADB accepts one regular file, resumed TAR requires Android’s NUL-separated file-list support, and hosted debug APKs use the runner’s debug signing identity. Keep the rebuild branch separate from `main` pending device validation.
 
-### Latest downloaded builds
+### Historical downloaded builds
 
 All four outputs use commit `a1960701b8bfa56c4131905a77fa2f05e8b95a05`. The collector stored them under `Artifacts/Windows/Fenrir-Storage` and `Artifacts/Android/Fenrir-Storage`, followed by the full commit and run ID with `-1` for the first attempt. The parallel `Artifacts/Logs/Fenrir-Storage` directories contain the essential tests and locally verified binary digests. Both release packages also include hosted `SHA256SUMS.txt` files verified against the downloads.
 
@@ -59,5 +65,4 @@ All four outputs use commit `a1960701b8bfa56c4131905a77fa2f05e8b95a05`. The coll
 
 ## Next
 
-- Follow the [Windows and physical-device checks](README.md). With the phone disconnected, drag the divider in both directions and scroll each pane separately. With an authorized device connected, verify the friendly name and raw model, compare transport against the actual connection, open and reopen a small test folder, and confirm listings refresh after reconnect. Use the History listing timings to compare the first and cached expansion.
-- Validate the new transfer and diagnostic paths on authorized isolated fixtures before considering a merge. Backup recovery reuses verified checkpoint files for the same selected paths and creates a fresh snapshot. Restore recovery retains matching files already published on Android.
+- Use the [handoff](handoff.md) when the user selects a component to carry forward. Validate that component with isolated fixtures and equivalent performance conditions before promoting a replacement.

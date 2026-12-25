@@ -1,6 +1,6 @@
 # Fenrir Storage agent instructions
 
-- Read STATUS.md and check recent commits and GitHub Actions before picking up an unfinished task.
+- Read [handoff.md](handoff.md) and [STATUS.md](STATUS.md), then check recent commits and GitHub Actions before reusing a component or picking up an unfinished task.
 - Prioritize performance, battery efficiency, simplicity and data integrity. Avoid overengineering and excessive planning.
 - Prefer native APIs and proven system binaries. Minimize external dependencies and keep memory and concurrency bounded.
 - Avoid unnecessary background services, polling and wakelocks. Exclude telemetry, analytics and automatic background indexing.

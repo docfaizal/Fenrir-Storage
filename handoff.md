@@ -1,0 +1,90 @@
+# Fenrir Storage handoff
+
+The user is selecting parts to reuse. Desktop transfer speed did not meet their expectations. They also reported broad feature failures and an unsatisfactory interface in Fenrir Doctor. Treat both apps as prototypes and use the sections below to choose a component, recover its context, and verify it independently. A hosted build establishes that the source compiles and its automated tests pass. Device behavior and transfer speed require separate evidence.
+
+## Repository and build references
+
+| Reference | Purpose |
+| --- | --- |
+| [`rust-rebuild`](https://github.com/docfaizal/Fenrir-Storage/tree/rust-rebuild) | Current native Windows and Kotlin source, hosted CI, and this handoff. |
+| [`1d6253a`](https://github.com/docfaizal/Fenrir-Storage/commit/1d6253aaf1d9a5ad252fd3841c0b09abe78f61d5) | Latest verified Windows build source. Includes the Windows ADB binary transport and restore control-response fixes. |
+| [`a196070`](https://github.com/docfaizal/Fenrir-Storage/commit/a1960701b8bfa56c4131905a77fa2f05e8b95a05) | Source for both published 0.3.0 prereleases. The Windows release predates the binary transport fix. |
+| [`main`](https://github.com/docfaizal/Fenrir-Storage/tree/main) and [`legacy/python-desktop`](https://github.com/docfaizal/Fenrir-Storage/tree/legacy/python-desktop) | Legacy source, fake ADB tests, and measured transfer experiments. Both point to `9f2d8af` at handoff. The native rebuild has not been merged. |
+| [AGENTS.md](AGENTS.md) and [STATUS.md](STATUS.md) | Workspace requirements and historical build results. Historical local artifact paths may refer to downloads removed during cleanup. |
+
+## What to reuse first
+
+| Component | Source | Useful behavior |
+| --- | --- | --- |
+| Windows browsing and selection | [`browser.rs`](desktop/native/src/browser.rs), [`ui.rs`](desktop/native/src/ui.rs), [`ui/view.rs`](desktop/native/src/ui/view.rs), [`worker.rs`](desktop/native/src/worker.rs) | Logical storage roots, lazy directory browsing, separate selections, bounded worker queues, and a native Windows folder picker. The layout can be replaced independently of the transfer logic. |
+| Device discovery and raw transport | [`adb.rs`](desktop/native/src/adb.rs), [`adb/binary_shell.rs`](desktop/native/src/adb/binary_shell.rs) | Find official ADB, identify authorized transports, verify root, read directory metadata, and exchange byte-exact stdin/stdout with separate stderr and exit status through shell v2. |
+| Transfer orchestration | [`transfer.rs`](desktop/native/src/transfer.rs) | Device revalidation, cancellation, progress, SHA-256 streaming, and transport selection. The direct-copy path uses ADB sync for one file. |
+| Backup safety and manifest | [`transfer/backup.rs`](desktop/native/src/transfer/backup.rs) | Stage incomplete work, validate paths, preserve file bytes and metadata, map Windows-incompatible names, and publish verified snapshots. Tests cover large directory listings, cancellation, truncated inputs, and name collisions. |
+| Selective restore and recovery | [`transfer/restore.rs`](desktop/native/src/transfer/restore.rs) | Resolve manifest paths, preflight conflicts and free space, transfer into a stage, verify staged bytes, publish, and check sizes and timestamps. Treat the full GUI restore as pending validation. |
+| Android building blocks | [`Doctor.kt`](android/src/main/java/io/github/docfaizal/fenrirstorage/Doctor.kt), [`MediaDetails.kt`](android/src/main/java/io/github/docfaizal/fenrirstorage/MediaDetails.kt), [`RestoreManifest.kt`](android/src/main/java/io/github/docfaizal/fenrirstorage/RestoreManifest.kt), [`StorageFiles.kt`](android/src/main/java/io/github/docfaizal/fenrirstorage/StorageFiles.kt) | Scoped storage checks, MediaStore comparisons, scanner callback verification, manifest validation, SHA-256 checks, and previewed timestamp repair. Validate each piece across real device permissions before integrating it into another app. |
+| Legacy implementation and tests | [`desktop/src/fenrir_storage`](https://github.com/docfaizal/Fenrir-Storage/tree/legacy/python-desktop/desktop/src/fenrir_storage), [`desktop/tests`](https://github.com/docfaizal/Fenrir-Storage/tree/legacy/python-desktop/desktop/tests) | Transfer and archive contracts, fake ADB fixtures, publish safety, and a useful prior benchmark. Reuse ideas and tests as appropriate for the chosen runtime. |
+
+## Backup format and restore paths
+
+- A successful backup is a `Fenrir-…` directory containing `files/` and `fenrir-manifest.json`. Copy the whole directory when moving a backup to another PC. The Windows drive letter and snapshot directory name are independent of the original Android paths.
+- The v1 manifest records `version`, `status`, `destination_verified`, `source_verified`, transfer method, and `entries`. Each entry records its original `path`, the actual Windows `stored_path`, kind, byte count, file SHA-256, modification seconds and nanoseconds, timestamp precision, and available MediaStore dates. Directory entries have no file hash. Use `stored_path` to locate a payload and `path` to identify its original logical location.
+- The Android folder currently open in **Shared** mode is the restore base. Fenrir appends the saved root-relative path. For example, `Pictures/Trips` goes back to `Internal storage/Pictures/Trips` when the base is Internal storage. Choosing `Download` as the base gives `Internal storage/Download/Pictures/Trips`. Arbitrary per-folder path remapping is outside the current restore implementation.
+- A `.incomplete` directory is staging or recovery data. The fixed Windows build separates its TAR recovery fingerprint from older Windows text-pipe checkpoints. Use a fresh verified backup when recovering from the old TAR corruption. Keep the source and the older snapshots until integrity is established.
+- Root backup reads `/data/media/0` when explicitly selected and authorized. Ordinary shared reads and all restores use `/storage/emulated/0`. `Android/data` and `Android/obb` require app-aware handling and are excluded from ordinary restore. Prefer **Stop on conflict** for initial testing. **Resume matching files** skips published files with the same bytes. **Replace existing files** applies only to selected regular files.
+- Preserve traversal and symlink checks, Windows name mapping, checksum checks, staging, and final status when porting the engine. A clean TCP connection, successful TAR parse, or correct byte count alone does not establish source integrity. Treat embedded EXIF and video timestamps, filesystem modification times, and MediaStore indexing dates as separate metadata. The manifest records available MediaStore dates for diagnosis.
+
+## What was verified and what remains open
+
+| Check | Evidence |
+| --- | --- |
+| Windows CI | `1d6253a` passed rustfmt, Clippy, all 40 tests, packaging, and checksum generation in [development](https://github.com/docfaizal/Fenrir-Storage/actions/runs/51834523008) and [optimized release](https://github.com/docfaizal/Fenrir-Storage/actions/runs/51834523028). |
+| Windows TAR failure | On the POCO X7 Pro with Windows ADB Platform Tools 37.0.1, `adb shell -T` changed LF to CRLF on stdout and altered a binary stdin fixture. The resulting two-folder TAR failed parsing. `exec-out` and direct shell v2 preserved bytes. The fix uses shell v2 with the already authorized local ADB server for binary transfers and transfer control responses. Stdin, stdout, stderr, and exit status remain separate. |
+| Windows physical backup | The [patched development build at `ccba30b`](https://github.com/docfaizal/Fenrir-Storage/actions/runs/51833669249) completed a rooted backup of two synthetic folders through the GUI. Both files matched independent Android and Windows SHA-256 checks. The user's later screenshot also showed an app-reported verified backup. Their workload was not timed or independently checked. |
+| Restore | The isolated shell v2 protocol test restored both synthetic files with matching hashes as the ordinary shell user. The first patched GUI run exposed CRLF in the `mktemp` response. `1d6253a` routed those responses through shell v2 as well. The optimized GUI restore retest was stopped, so the full app path after that final fix remains unverified. |
+| Windows performance | The user reported low speed. The optimized hosted 8 MiB in-memory copy-and-hash fixture took about 5.7–6.4 ms across buffers. It measures neither ADB nor Windows disk I/O. There is no measured Fenrir Desktop 0.3.0 device throughput or evidence that it reaches the 95% raw ADB target. |
+| Android build | At `a196070`, [debug](https://github.com/docfaizal/Fenrir-Storage/actions/runs/51791227818) and [release](https://github.com/docfaizal/Fenrir-Storage/actions/runs/51791227822) each passed 10 unit tests and lint. The [signing run](https://github.com/docfaizal/Fenrir-Storage/actions/runs/51793259156) verified alignment, the signer, and the signed APK. These checks did not validate Compose usability or the device permissions required for each feature. |
+| Android user report | The signed prerelease was tested by the user, who reported widespread feature failures and poor UI. Individual failure conditions remain undocumented. Treat the UI and diagnostics as paused prototypes. |
+
+### If performance is the next task
+
+1. Use an authorized phone and isolated fixtures. Run one large file and one tree of small files. Match data, storage, physical link, root mode and verification settings between Fenrir and the ADB/TAR reference. Compare USB and wireless separately. Repeat each run and report median payload MiB/s and total wall time.
+2. Time inventory/preflight, bytes in transit, Windows writes, destination re-read, optional source hashing, per-path metadata and MediaStore queries, and restore publication separately. Compare the same verification scope. Keep length, hash, conflict, cancellation, and timestamp checks visible in the result.
+3. Measure suspected costs before optimizing. The current backup hashes while writing, reads the local payload again for destination verification, issues Android `stat` calls in shell batches, and can query MediaStore. Optional source verification adds a full Android read. Restore can hash locally, hash on Android in staging, and perform repeated per-path metadata checks before reporting completion. Many small files can amplify per-file costs even when network bandwidth is healthy. Direct ADB covers one file and Auto primarily chooses based on a file-size and extension heuristic.
+4. Reuse the [legacy benchmark method](https://github.com/docfaizal/Fenrir-Storage/blob/legacy/python-desktop/STATUS.md). Its synthetic 64.125 MiB fixture measured 7.65/16.70 MiB/s USB TAR backup/restore and 26.65/14.98 MiB/s USB Direct backup/restore with a temporary Python CLI harness. Wireless TAR was 2.74/4.82 MiB/s and Wireless Direct was 4.70/3.91 MiB/s. Those figures describe that harness and test conditions. In that experiment, the first independent read-back changed file modification times. The harness reapplied them and then rechecked bytes and dates. Capture date measurements after verification as well as immediately after publication.
+5. Before using a replacement for real backups, validate byte equality, modification-time precision, hidden and empty entries, Unicode and case collisions, large files, insufficient space, destination conflicts, cancellation, reconnect and recovery. Keep failures visible and keep partial snapshots out of the completed list.
+
+### If Android is the next task
+
+[`MainActivity.kt`](android/src/main/java/io/github/docfaizal/fenrirstorage/MainActivity.kt) owns the current screen flow. Split or replace the UI only if the selected scope needs it. Identify a single task the user wants and reproduce its symptom before reusing the UI. A useful first vertical slice is selecting an authorized synthetic folder, seeing a specific diagnostics result, and confirming one before/after repair with visible evidence.
+
+Check shared-storage permission, Android 15 provider visibility, `.nomedia`, denied root, partial scanner callbacks, and missing or stale rows. The timestamp path must recheck file bytes and the previewed timestamp before changing metadata. There is no proven vendor-specific permission or Gallery repair. Avoid automatic destructive cleanup. Validate ordinary access before trying optional rooted inspection. Relevant boundary tests live in [`DoctorSafetyTest.kt`](android/src/test/java/io/github/docfaizal/fenrirstorage/DoctorSafetyTest.kt).
+
+## Build and working-environment contract
+
+- Follow the cloud-first policy in [AGENTS.md](AGENTS.md). Keep the Windows computer for editing, Git/GitHub CLI, ADB Platform Tools, and authorized physical-device checks. Compile, resolve dependencies, format-check, lint, and run automated tests on GitHub Actions. The approved process needs no local compiler, SDK, emulator, Docker, or new toolchain.
+- Windows uses GitHub `windows-2025`, Rust `1.93.0`, `x86_64-pc-windows-msvc`, the committed `Cargo.lock`, and the existing package and checksum steps. Use release builds for performance experiments. Dependencies and toolchain settings are pinned in [`Cargo.toml`](desktop/native/Cargo.toml), [`Cargo.lock`](desktop/native/Cargo.lock), and [`rust-toolchain.toml`](desktop/native/rust-toolchain.toml).
+- Fenrir Doctor uses hosted Ubuntu, JDK `17.0.21+2`, Gradle wrapper `8.13`, AGP `8.13.2`, Kotlin `2.3.21`, Compose Material 3, Android compile/target SDK 36, minimum SDK 35, and R8 for release. Keep the checked-in lockfile and verified wrapper. Maven Central returned HTTP 429 during one rebuild, so the proven signing workflow can promote an existing successful release artifact without compiling it again.
+- The workflows are [Windows](.github/workflows/windows.yml) and [Android](.github/workflows/android.yml). Keep `main` and both published prereleases separate from new work unless the user explicitly authorizes promotion. Do not rely on an Actions artifact being available indefinitely. Development artifacts use seven-day retention.
+- For a Windows release-mode CI build, run `gh workflow run windows.yml --ref rust-rebuild -f profile=release`. Before dispatching, check whether the exact commit/profile already has a queued or running job. For Android, select the desired `profile` on `android.yml` only if the user resumes that scope. To sign, the protected `android-release-signing` environment requires `sign_release=true` and a trusted branch. `source_release_run` can select an exact successful unsigned release. Keep the existing Android signing identity for updates and keep all private key material outside source and logs.
+- To retrieve an exact Windows or Android build, run the collector from the working directory where `Artifacts` should live. Use the full source SHA and the intended profile's run ID. The collector checks the run and saves artifacts and reports by SHA, run and attempt. Use the published signed release for the durable Android reference. [`Get-BuildArtifacts.ps1`](.github/scripts/Get-BuildArtifacts.ps1)
+
+```powershell
+& .\Fenrir-Storage\.github\scripts\Get-BuildArtifacts.ps1 `
+  -Repository docfaizal/Fenrir-Storage `
+  -Commit 1d6253aaf1d9a5ad252fd3841c0b09abe78f61d5 `
+  -Workflow windows.yml `
+  -RunId 51834523028
+```
+
+- Do device tests only with authorization and generated test data. Use official ADB and an explicitly selected transport. Do not touch personal media or backups, reset Android system services, remount partitions, or change root configuration. On the user's Windows workstation, consult `%USERPROFILE%\.gemini\config\rules\hyperos_rea.md` before POCO work. User backups such as `D:\Android` are outside artifact cleanup. Keep credentials, device serials, and sensitive paths out of shared fixtures and logs.
+
+## Retained reference and cleanup record
+
+- The only retained local Fenrir package is the optimized Windows baseline by source commit and run under `Artifacts/Windows/Fenrir-Storage/1d6253aaf1d9a5ad252fd3841c0b09abe78f61d5/51834523028-1/Fenrir-Desktop-Windows-x64-release-1d6253aaf1d9a5ad252fd3841c0b09abe78f61d5/`. It contains five files. `Fenrir.exe` is 6,318,592 bytes with SHA-256 `c2e3dfeade7717fe225aabae1704af63067f38efdade9aca094a50faa432a454`. This is the fixed reference for comparison or retesting, with device-validation gaps listed above.
+- The [Windows 0.3.0 prerelease](https://github.com/docfaizal/Fenrir-Storage/releases/tag/fenrir-desktop-v0.3.0) is a historical browser build reference. Use the retained later Windows build for TAR work. The [signed Android prerelease](https://github.com/docfaizal/Fenrir-Storage/releases/tag/fenrir-doctor-v0.3.0) remains available online. The APK is 2,124,649 bytes with SHA-256 `0232c82c57a1675d863d17c5bb9fc62b6e1d9684f64b2222cef7344414a54d07`.
+- Cleanup moved 3,110 files totaling 309,163,176 bytes to the Windows Recycle Bin. This includes old Windows bundles, development EXEs, local APK downloads, temporary hosted formatting copies, and the synthetic Windows backup fixture. CI logs, test reports, timing records, Git history, public releases, and the other workspace project were retained.
+- The ignored `desktop/build/lib/fenrir_storage/` folder on this workstation holds older Python source copies. Some differ from the legacy branch and did not match a tracked blob in the local history check. It was retained as a read-only reference for comparison. Other ignored local source and the existing Python environment were left alone. The repository branch is the starting point for work on a different computer.
+
+## Starter prompt for another agent
+
+> Read `handoff.md`, `AGENTS.md`, and `STATUS.md` on `rust-rebuild`. Ask me which single component I want to carry forward if it is unclear. Reuse the smallest tested component and its tests. Keep my existing backups untouched and the apps paused until I choose a scope. Use hosted CI for every build and verify actual performance and device behavior before calling a replacement stable.
