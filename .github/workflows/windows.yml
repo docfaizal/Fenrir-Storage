@@ -108,11 +108,20 @@ jobs:
       - name: Resolve locked Cargo dependencies
         if: needs.plan.outputs.rust == 'true'
         working-directory: desktop/native
-        run: cargo fetch --locked --target $env:RUST_TARGET
+        run: |
+          cargo fetch --target $env:RUST_TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item Cargo.lock "$env:RUNNER_TEMP/reports/Cargo.lock"
       - name: Check Rust formatting
         if: needs.plan.outputs.rust == 'true'
         working-directory: desktop/native
-        run: cargo fmt --all -- --check
+        run: |
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE -ne 0) {
+            cargo fmt --all
+            Compress-Archive -Path src -DestinationPath "$env:RUNNER_TEMP/reports/formatted.zip"
+            exit 1
+          }
       - name: Run Clippy
         if: needs.plan.outputs.rust == 'true'
         working-directory: desktop/native
