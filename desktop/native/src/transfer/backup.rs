@@ -1,5 +1,5 @@
 use super::{
-    BUFFER, Method, Transfer, belongs, direct_candidate, hash_copy, invalid, note, relative,
+    BUFFER, Method, Transfer, belongs, direct_candidate, hash_copy, invalid, relative,
     remote_child,
 };
 use crate::adb::{PRIVATE, SHARED, as_user, quote};
@@ -325,7 +325,13 @@ pub(super) fn run(connection: &mut Transfer<'_>, options: Options<'_>) -> io::Re
         &ordered,
         method.label(),
     ))?;
-    let request = format!("{:x}", Sha256::digest(&request));
+    let mut request_hash = Sha256::new();
+    request_hash.update(request);
+    if method == Method::Tar {
+        // Checkpoints made through Windows ADB's text pipes may contain changed bytes.
+        request_hash.update(b"\0adb-shell-v2");
+    }
+    let request = format!("{:x}", request_hash.finalize());
     let previous = if resume {
         find_checkpoint(destination, &request)?
     } else {
@@ -404,18 +410,13 @@ fn stream(
         .collect::<Vec<_>>()
         .join(" ");
     let script = as_user(&format!("tar -cf - -C {} {selected}", quote(base)), root);
-    connection.command(
-        &["shell", "-T", &script],
-        false,
-        |connection, _, input, activity, started| {
+    connection.binary_shell(&script, false, |connection, _, input| {
             extract_archive(input, snapshot, paths, |size| {
                 connection.check()?;
-                note(activity, started);
                 connection.advance(size);
                 Ok(())
             })
-        },
-    )
+    })
 }
 
 fn find_checkpoint(
@@ -587,10 +588,7 @@ fn stream_remaining(
         &format!("cd {} && find {selected} -print0", quote(base)),
         root,
     );
-    let remaining = connection.command(
-        &["shell", "-T", &listing],
-        false,
-        |connection, _, output, activity, started| {
+    let remaining = connection.binary_shell(&listing, false, |connection, _, output| {
             const INVENTORY_LIMIT: usize = 64 * 1024 * 1024;
             let mut inventory = Vec::new();
             let mut chunk = vec![0; BUFFER];
@@ -600,7 +598,6 @@ fn stream_remaining(
                 if bytes == 0 {
                     break;
                 }
-                note(activity, started);
                 inventory.extend_from_slice(&chunk[..bytes]);
                 if inventory.len() > INVENTORY_LIMIT {
                     return Err(invalid(
@@ -609,8 +606,7 @@ fn stream_remaining(
                 }
             }
             remaining_names(&inventory, paths, &snapshot.seen)
-        },
-    )?;
+    })?;
     if remaining.is_empty() {
         return Ok(());
     }
@@ -622,21 +618,20 @@ fn stream_remaining(
         &format!("tar --null --no-recursion -cf - -C {} -T -", quote(base)),
         root,
     );
-    connection.command(
-        &["shell", "-T", &script],
-        true,
-        |connection, input, output, activity, started| {
+    connection.binary_shell(&script, true, |connection, input, output| {
             std::thread::scope(|threads| {
                 let mut stdin = input.expect("ADB TAR list input pipe");
-                let send = threads.spawn(move || stdin.write_all(&remaining));
-                let result = extract_archive(output, snapshot, paths, |size| {
+                let send = threads.spawn(move || {
+                    stdin.write_all(&remaining)?;
+                    stdin.close()
+                });
+                let result = extract_archive(&mut *output, snapshot, paths, |size| {
                     connection.check()?;
-                    note(activity, started);
                     connection.advance(size);
                     Ok(())
                 });
                 if result.is_err() {
-                    activity.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
+                    output.abort();
                 }
                 let sent = send.join().expect("ADB TAR inventory writer");
                 result.and(sent)?;
@@ -647,8 +642,7 @@ fn stream_remaining(
                 }
                 Ok(())
             })
-        },
-    )
+    })
 }
 
 fn remaining_names(

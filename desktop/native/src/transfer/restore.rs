@@ -1,7 +1,7 @@
 use super::backup::Stamp;
 use super::{
-    BUFFER, Conflict, Method, Transfer, belongs, denied, direct_candidate, hash_copy, invalid,
-    note, relative, remote_child,
+    BUFFER, Conflict, Method, ShellInput, Transfer, belongs, denied, direct_candidate, hash_copy,
+    invalid, relative, remote_child,
 };
 use crate::adb::{SHARED, quote};
 use sha2::{Digest, Sha256};
@@ -478,59 +478,56 @@ fn stream(session: &mut Transfer<'_>, plan: &mut [Item], stage: &str) -> io::Res
         ""
     };
     let script = format!("umask 077; tar -o{modes} -xf - -C {}", quote(stage));
-    session.command(
-        &["shell", "-T", &script],
-        true,
-        |session, input, output, activity, started| {
-            let input = input.expect("ADB TAR input pipe");
-            let mut tar = tar::Builder::new(io::BufWriter::with_capacity(BUFFER, input));
-            for item in plan.iter_mut().filter(|item| !item.skip) {
-                session.check()?;
-                note(activity, started);
-                let mut header = tar::Header::new_gnu();
-                header.set_size(item.size);
-                header.set_uid(0);
-                header.set_gid(0);
-                header.set_mode(if item.directory { 0o700 } else { 0o600 });
-                header.set_mtime(u64::try_from(item.stamp.seconds).unwrap_or_default());
-                if item.directory {
-                    header.set_entry_type(tar::EntryType::Directory);
-                }
-                let raw_name = format!("./{}", item.name);
-                set_name(&mut tar, &mut header, &raw_name)?;
-                header.set_cksum();
-                if item.directory {
-                    tar.append(&header, io::empty())?;
-                } else {
-                    let mut file = File::open(&item.path)?.take(item.size);
-                    let mut hasher = Sha256::new();
-                    let mut read = 0;
-                    let mut content = Reader {
-                        inner: &mut file,
-                        consume: |data: &[u8]| {
-                            session.check()?;
-                            note(activity, started);
-                            hasher.update(data);
-                            read += data.len() as u64;
-                            session.advance(data.len());
-                            Ok(())
-                        },
-                    };
-                    tar.append(&header, &mut content)?;
-                    if read != item.size || file.into_inner().metadata()?.len() != item.size {
-                        return Err(io::Error::other(format!(
-                            "Windows source changed: {}",
-                            item.path.display()
-                        )));
-                    }
-                    store_digest(item, format!("{:x}", hasher.finalize()))?;
-                }
+    session.binary_shell(&script, true, |session, input, output| {
+        std::thread::scope(|threads| {
+            let read_status = threads.spawn(|| io::copy(output, &mut io::sink()).map(|_| ()));
+            let written = write_archive(session, plan, input.expect("ADB TAR input pipe"));
+            let status = read_status.join().expect("ADB TAR status reader");
+            written.and(status)
+        })
+    })
+}
+
+fn write_archive(session: &mut Transfer<'_>, plan: &mut [Item], input: ShellInput<'_>) -> io::Result<()> {
+    let mut tar = tar::Builder::new(io::BufWriter::with_capacity(BUFFER, input));
+    for item in plan.iter_mut().filter(|item| !item.skip) {
+        session.check()?;
+        let mut header = tar::Header::new_gnu();
+        header.set_size(item.size);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mode(if item.directory { 0o700 } else { 0o600 });
+        header.set_mtime(u64::try_from(item.stamp.seconds).unwrap_or_default());
+        if item.directory {
+            header.set_entry_type(tar::EntryType::Directory);
+        }
+        let raw_name = format!("./{}", item.name);
+        set_name(&mut tar, &mut header, &raw_name)?;
+        header.set_cksum();
+        if item.directory {
+            tar.append(&header, io::empty())?;
+        } else {
+            let mut file = File::open(&item.path)?.take(item.size);
+            let mut hasher = Sha256::new();
+            let mut read = 0;
+            let mut content = Reader {
+                inner: &mut file,
+                consume: |data: &[u8]| {
+                    session.check()?;
+                    hasher.update(data);
+                    read += data.len() as u64;
+                    session.advance(data.len());
+                    Ok(())
+                },
+            };
+            tar.append(&header, &mut content)?;
+            if read != item.size || file.into_inner().metadata()?.len() != item.size {
+                return Err(io::Error::other(format!("Windows source changed: {}", item.path.display())));
             }
-            tar.into_inner()?.flush()?;
-            io::copy(output, &mut io::sink())?;
-            Ok(())
-        },
-    )
+            store_digest(item, format!("{:x}", hasher.finalize()))?;
+        }
+    }
+    tar.into_inner()?.into_inner().map_err(|error| error.into_error())?.close()
 }
 
 fn set_name(

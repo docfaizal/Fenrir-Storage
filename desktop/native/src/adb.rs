@@ -1,5 +1,7 @@
 use crate::browser::Entry;
 
+pub(crate) mod binary_shell;
+
 use std::collections::HashMap;
 use std::env;
 use std::io::{self, Read, Write};

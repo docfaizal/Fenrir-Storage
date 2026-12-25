@@ -1,6 +1,7 @@
 mod backup;
 mod restore;
 
+use crate::adb::binary_shell::{self, ShellInput, ShellOutput};
 use crate::adb::{Adb, Device, DeviceState, RootChecks};
 use sha2::{Digest, Sha256};
 use std::io::{self, Read, Write};
@@ -300,6 +301,27 @@ impl<'a> Transfer<'a> {
             }
             Ok(bytes)
         })
+    }
+
+    fn binary_shell<T>(
+        &mut self,
+        script: &str,
+        input: bool,
+        consume: impl FnOnce(&mut Self, Option<ShellInput<'a>>, &mut ShellOutput<'a>) -> io::Result<T>,
+    ) -> io::Result<T> {
+        self.check()?;
+        let (mut output, stdin) = binary_shell::connect(&self.device, script, self.cancelled, IDLE_LIMIT)?;
+        let stdin = if input {
+            Some(stdin)
+        } else {
+            stdin.close()?;
+            None
+        };
+        let result = consume(self, stdin, &mut output);
+        self.check()?;
+        let result = result?;
+        io::copy(&mut output, &mut io::sink())?;
+        Ok(result)
     }
 
     fn sync_file(&mut self, args: &[&str], total: u64) -> io::Result<()> {
