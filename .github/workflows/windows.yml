@@ -1,0 +1,246 @@
+name: Windows
+run-name: Windows · ${{ (inputs.profile == 'release' || github.ref_type == 'tag') && 'release' || 'development' }} · ${{ github.sha }}
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths:
+      - 'desktop/**'
+      - 'shared/**'
+      - 'schemas/**'
+      - 'manifests/**'
+      - 'build-config/**'
+      - 'manifest*.json'
+      - 'schema*.json'
+      - '.gitattributes'
+      - 'LICENSE'
+      - '.github/scripts/plan-build.ps1'
+      - '.github/workflows/windows.yml'
+      - '!**/docs/**'
+      - '!**/*.md'
+  pull_request:
+    branches: [main]
+  merge_group:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Build profile
+        type: choice
+        options: [development, release]
+        default: development
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ (inputs.profile == 'release' || github.ref_type == 'tag') && format('release-{0}', github.run_id) || 'development' }}
+  cancel-in-progress: ${{ inputs.profile != 'release' && github.ref_type != 'tag' }}
+
+env:
+  BUILD_MODE: ${{ (inputs.profile == 'release' || github.ref_type == 'tag') && 'release' || 'development' }}
+
+jobs:
+  plan:
+    name: Select Windows components
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      rust: ${{ steps.plan.outputs.rust }}
+      python: ${{ steps.plan.outputs.python }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Apply path and component filters
+        id: plan
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: ./.github/scripts/plan-build.ps1 -Workflow windows.yml
+
+  build:
+    name: Windows x64 build
+    needs: plan
+    if: needs.plan.outputs.rust == 'true' || needs.plan.outputs.python == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      RUST_TARGET: x86_64-pc-windows-msvc
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: never
+      WINDOWS_BINARY: fenrir-desktop.exe
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Prepare build reports
+        run: |
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/reports" | Out-Null
+          @("commit=$env:GITHUB_SHA", "profile=$env:BUILD_MODE", "target=$env:RUST_TARGET") |
+            Set-Content "$env:RUNNER_TEMP/reports/build.txt"
+      - name: Install pinned Rust
+        if: needs.plan.outputs.rust == 'true'
+        working-directory: desktop/native
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup show
+          $toolchain = (rustup show active-toolchain).Split(" ")[0]
+          "RUSTUP_TOOLCHAIN=$toolchain" >> $env:GITHUB_ENV
+          rustc -Vv
+      - name: Restore Rust dependency cache
+        if: needs.plan.outputs.rust == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: desktop/native -> target
+          key: ${{ format('{0}-{1}-{2}', env.RUST_TARGET, env.BUILD_MODE, hashFiles('desktop/native/Cargo.lock')) }}
+          cache-bin: false
+          save-if: ${{ github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch && github.ref_type == 'branch' || github.ref == 'refs/heads/rebuild') }}
+      - name: Resolve locked Cargo dependencies
+        if: needs.plan.outputs.rust == 'true'
+        working-directory: desktop/native
+        run: cargo fetch --locked --target $env:RUST_TARGET
+      - name: Check Rust formatting
+        if: needs.plan.outputs.rust == 'true'
+        working-directory: desktop/native
+        run: cargo fmt --all -- --check
+      - name: Run Clippy
+        if: needs.plan.outputs.rust == 'true'
+        working-directory: desktop/native
+        run: |
+          $profile = if ($env:BUILD_MODE -eq 'release') { @('--release') } else { @() }
+          cargo clippy --locked --offline --target $env:RUST_TARGET --all-targets @profile -- -D warnings
+      - name: Test Rust
+        if: needs.plan.outputs.rust == 'true'
+        working-directory: desktop/native
+        run: |
+          $profile = if ($env:BUILD_MODE -eq 'release') { @('--release') } else { @() }
+          cargo test --locked --offline --target $env:RUST_TARGET @profile 2>&1 |
+            Tee-Object "$env:RUNNER_TEMP/reports/rust-tests.txt"
+      - name: Build and stage native executable
+        if: needs.plan.outputs.rust == 'true'
+        working-directory: desktop/native
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $profile = if ($env:BUILD_MODE -eq 'release') { @('--release') } else { @() }
+          $targetProfile = if ($env:BUILD_MODE -eq 'release') { 'release' } else { 'debug' }
+          cargo build --locked --offline --target $env:RUST_TARGET @profile
+          $portable = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/portable"
+          Copy-Item "target/$env:RUST_TARGET/$targetProfile/$env:WINDOWS_BINARY" $portable
+          Copy-Item "../../LICENSE" $portable
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        if: needs.plan.outputs.python == 'true'
+        with:
+          python-version: '3.12.10'
+      - name: Build and install Windows Python wheel
+        if: needs.plan.outputs.python == 'true'
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip wheel --no-deps --wheel-dir "$env:RUNNER_TEMP/cli-dist" ./desktop
+          $wheel = Get-ChildItem "$env:RUNNER_TEMP/cli-dist/*.whl" | Select-Object -First 1
+          python -m pip install --no-index --no-deps $wheel.FullName
+      - name: Test installed CLI on Windows
+        if: needs.plan.outputs.python == 'true'
+        run: python -m unittest discover -s desktop/tests -v 2>&1 | Tee-Object "$env:RUNNER_TEMP/reports/python-tests.txt"
+      - name: Resolve locked Windows packaging dependencies
+        if: needs.plan.outputs.rust == 'true' && needs.plan.outputs.python == 'true'
+        run: python -m pip install --only-binary=:all: --require-hashes -r desktop/native/packaging-requirements.txt
+      - name: Bundle the transfer workspace and verify both entry points
+        if: needs.plan.outputs.rust == 'true' && needs.plan.outputs.python == 'true'
+        working-directory: desktop/native
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $portable = "$env:RUNNER_TEMP/portable"
+          python -m PyInstaller --noconfirm --onedir --noupx --name workspace `
+            --distpath $portable --workpath "$env:RUNNER_TEMP/freeze" `
+            --specpath "$env:RUNNER_TEMP/freeze-spec" --copy-metadata fenrir-storage workspace.py
+          $workspaceExe = "$portable/workspace/fenrir-storage.exe"
+          Rename-Item "$portable/workspace/workspace.exe" 'fenrir-storage.exe'
+          & $workspaceExe --help
+          $check = Start-Process "$portable/$env:WINDOWS_BINARY" -ArgumentList '--check-package' -WindowStyle Hidden -Wait -PassThru
+          if ($check.ExitCode -ne 0) { throw "Launcher package check failed with exit code $($check.ExitCode)" }
+          Copy-Item "$env:pythonLocation/LICENSE.txt" "$portable/Python-LICENSE.txt"
+      - name: Record portable build provenance
+        if: needs.plan.outputs.rust == 'true'
+        run: |
+          $portable = "$env:RUNNER_TEMP/portable"
+          Copy-Item "$env:RUNNER_TEMP/reports/build.txt" $portable
+          if ($env:BUILD_MODE -eq 'release') {
+            Push-Location -LiteralPath $portable
+            try {
+              $files = Get-ChildItem -File -Recurse | Sort-Object FullName
+              $files | ForEach-Object {
+                $relative = [IO.Path]::GetRelativePath($portable, $_.FullName).Replace('\', '/')
+                $digest = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+                "$digest  $relative"
+              } | Set-Content -Encoding ascii SHA256SUMS.txt
+            } finally {
+              Pop-Location
+            }
+          }
+      - name: Upload portable Windows build
+        if: needs.plan.outputs.rust == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Fenrir-Desktop-Windows-x64-${{ env.BUILD_MODE }}-${{ github.sha }}
+          path: ${{ runner.temp }}/portable/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload Python wheel
+        if: needs.plan.outputs.python == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Python-CLI-Wheel-${{ github.sha }}
+          path: ${{ runner.temp }}/cli-dist/*.whl
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload Windows test reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Build-Test-Reports-Windows-${{ github.sha }}
+          path: ${{ runner.temp }}/reports/
+          if-no-files-found: warn
+          retention-days: 7
+
+  python-linux:
+    name: CLI smoke tests on Linux
+    needs: plan
+    if: needs.plan.outputs.python == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.12.16'
+      - name: Build, install and test CLI
+        run: |
+          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/cli-dist" ./desktop
+          python -m pip install --no-index --no-deps "$RUNNER_TEMP"/cli-dist/*.whl
+          python -m unittest discover -s desktop/tests -v
+
+  validation:
+    name: Windows validation
+    needs: [plan, build, python-linux]
+    if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      PLAN: ${{ needs.plan.result }}
+      BUILD: ${{ needs.build.result }}
+      CLI: ${{ needs.python-linux.result }}
+    steps:
+      - run: |
+          test "$PLAN" = success
+          [[ "$BUILD" = success || "$BUILD" = skipped ]]
+          [[ "$CLI" = success || "$CLI" = skipped ]]

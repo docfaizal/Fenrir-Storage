@@ -1,54 +1,163 @@
-name: Android APK
+name: Android
+run-name: Android · ${{ (inputs.profile == 'release' || github.ref_type == 'tag') && 'release' || 'development' }} · ${{ github.sha }}
 
 on:
   push:
     branches: [main]
+    tags: ['v*']
     paths:
       - 'android/**'
+      - 'shared/**'
+      - 'schemas/**'
+      - 'manifests/**'
+      - 'build-config/**'
+      - 'manifest*.json'
+      - 'schema*.json'
+      - '.gitattributes'
       - 'LICENSE'
+      - '.github/scripts/plan-build.ps1'
       - '.github/workflows/android.yml'
+      - '!**/docs/**'
+      - '!**/*.md'
   pull_request:
     branches: [main]
-    paths:
-      - 'android/**'
-      - 'LICENSE'
-      - '.github/workflows/android.yml'
+  merge_group:
   workflow_dispatch:
+    inputs:
+      profile:
+        description: Build profile
+        type: choice
+        options: [development, release]
+        default: development
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ (inputs.profile == 'release' || github.ref_type == 'tag') && format('release-{0}', github.run_id) || 'development' }}
+  cancel-in-progress: ${{ inputs.profile != 'release' && github.ref_type != 'tag' }}
+
+env:
+  BUILD_MODE: ${{ (inputs.profile == 'release' || github.ref_type == 'tag') && 'release' || 'development' }}
 
 jobs:
-  apk:
+  plan:
+    name: Select Android components
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      android: ${{ steps.plan.outputs.android }}
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+      - name: Apply path and component filters
+        id: plan
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: ./.github/scripts/plan-build.ps1 -Workflow android.yml
+
+  build:
+    name: Android build
+    needs: plan
+    if: needs.plan.outputs.android == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      ANDROID_PLATFORM: 'android-36'
+      ANDROID_BUILD_TOOLS: '35.0.0'
+      APK_NAME: fenrir-android
+    defaults:
+      run:
+        working-directory: android
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
         with:
           distribution: temurin
-          java-version: '17'
-      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+          java-version: '17.0.21+2'
+      - name: Restore Gradle cache and validate wrapper
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
         with:
-          gradle-version: '8.13'
+          validate-wrappers: true
           cache-provider: basic
-      - name: Build, test and lint debug APK
-        run: gradle --no-daemon --build-cache -p android assembleDebug testDebugUnitTest lintDebug
-      - name: Verify debug APK signature
+          cache-read-only: ${{ github.event_name == 'pull_request' || (github.ref != 'refs/heads/rebuild' && (github.ref_type != 'branch' || github.ref_name != github.event.repository.default_branch)) }}
+      - name: Ensure the pinned Android SDK components
         run: |
-          apk=android/build/outputs/apk/debug/fenrir-android-debug.apk
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$apk"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+          if [[ ! -f "$ANDROID_HOME/platforms/$ANDROID_PLATFORM/android.jar" ||
+                ! -x "$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS/apksigner" ]]; then
+            sdkmanager --install "platforms;$ANDROID_PLATFORM" "build-tools;$ANDROID_BUILD_TOOLS"
+          fi
+      - name: Build, unit test and lint
+        run: |
+          if [[ "$BUILD_MODE" == release ]]; then
+            variant=Release
+          else
+            variant=Debug
+          fi
+          ./gradlew --build-cache --no-configuration-cache --console=plain --profile \
+            "assemble$variant" "test${variant}UnitTest" "lint$variant"
+      - name: Validate and stage APK
+        run: |
+          signer="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS/apksigner"
+          mkdir -p "$RUNNER_TEMP/apk"
+          if [[ "$BUILD_MODE" == release ]]; then
+            apk="build/outputs/apk/release/$APK_NAME-release-unsigned.apk"
+            unzip -tq "$apk"
+            if "$signer" verify "$apk"; then
+              echo 'Unexpected signature on an unsigned release APK.' >&2
+              exit 1
+            fi
+            signing=release-unsigned
+          else
+            apk="build/outputs/apk/debug/$APK_NAME-debug.apk"
+            "$signer" verify "$apk"
+            signing=debug-signed
+          fi
+          filename="Fenrir-Doctor-Android-$signing.apk"
+          cp "$apk" "$RUNNER_TEMP/apk/$filename"
+          cp ../LICENSE "$RUNNER_TEMP/apk/"
+          cd "$RUNNER_TEMP/apk"
+          printf 'commit=%s\nprofile=%s\nsigning=%s\n' "$GITHUB_SHA" "$BUILD_MODE" "$signing" > build.txt
+          if [[ "$BUILD_MODE" == release ]]; then
+            sha256sum "$filename" > SHA256SUMS.txt
+          fi
+      - name: Upload APK
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: android-debug-apk
-          path: |
-            android/build/outputs/apk/debug/fenrir-android-debug.apk
-            LICENSE
+          name: Fenrir-Doctor-Android-${{ env.BUILD_MODE }}-${{ github.sha }}
+          path: ${{ runner.temp }}/apk/
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 7
+      - name: Upload Android test, lint and timing reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Build-Test-Reports-Android-${{ github.sha }}
+          path: |
+            android/build/test-results/
+            android/build/reports/
+          if-no-files-found: warn
+          retention-days: 7
+
+  validation:
+    name: Android validation
+    needs: [plan, build]
+    if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      PLAN: ${{ needs.plan.result }}
+      BUILD: ${{ needs.build.result }}
+    steps:
+      - run: |
+          test "$PLAN" = success
+          [[ "$BUILD" = success || "$BUILD" = skipped ]]

@@ -15,14 +15,13 @@ The reference setup is a POCO X7 Pro with Dimensity 8400 Ultra, UFS 4.0, USB 2.0
 
 ## Build and install
 
-- Run **Android APK** or **Python CLI** from [GitHub Actions](https://github.com/docfaizal/Fenrir-Storage/actions). The Android job compiles, runs filesystem unit tests, lints and checks the debug APK signature. Python jobs test the installed wheel on Windows and Ubuntu.
-- Download the debug APK or Python wheel from **Artifacts** in a run. Extract the archive before using the artifact.
-- In an active Python virtual environment, run **python -m pip install ./desktop** from the repository root, or install the downloaded wheel with pip. Run **fenrir-storage doctor** to check ADB.
-- Clone or open this same GitHub repository on another computer or smartphone. Read AGENTS.md and STATUS.md before making changes.
+- Run **Windows** or **Android** in GitHub Actions. For optimized builds, select `profile=release`. The jobs publish seven-day artifacts labeled with their source commit.
+- Extract the entire **Fenrir-Desktop-Windows-x64** artifact. Open **fenrir-desktop.exe** to reach the existing transfer workspace. The packaged **workspace/fenrir-storage.exe** also exposes the CLI. Put ADB Platform Tools on PATH or pass an explicit `--adb` path to the CLI.
+- The Android artifact contains a debug-signed APK in development mode or an unsigned APK plus SHA-256 checksums in release mode. Install a debug APK manually on an authorized Android 15+ device. A production APK requires your release signing workflow.
 
 ## Windows transfer workspace
 
-Run **fenrir-storage gui** or launch **fenrir-storage-gui** from the installed Python environment. The window uses Tk from the Windows Python installation and works with an authorized USB or wireless ADB connection.
+Open the portable launcher, or run the bundled **workspace/fenrir-storage.exe gui**. The workspace works with an authorized USB or wireless ADB connection.
 
 - **Backup** copies selected phone folders into independent TAR archives and manifests in a Windows backup folder.
 - **Push** sends selected ordinary Windows folders to an existing phone folder. **Restore** uses archives already in the backup catalog.

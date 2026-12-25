@@ -31,3 +31,7 @@ build/
 *.aab
 Thumbs.db
 .DS_Store
+
+# Local cloud build downloads and Rust output
+/Artifacts/
+/desktop/native/target/
