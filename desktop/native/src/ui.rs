@@ -409,6 +409,7 @@ impl Fenrir {
                 destination: windows,
                 verify_source: self.verify_source,
                 resume: self.resume_backup,
+                estimate: self.android.total,
             }
         };
         self.notice = None;

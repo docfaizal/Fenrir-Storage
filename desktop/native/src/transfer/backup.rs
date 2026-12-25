@@ -243,10 +243,11 @@ pub(super) struct Options<'a> {
     pub requested: Method,
     pub verify_source: bool,
     pub resume: bool,
+    pub estimate: Option<u64>,
 }
 
 pub(super) fn run(connection: &mut Transfer<'_>, options: Options<'_>) -> io::Result<String> {
-    let Options { root, selection: selected, destination, requested, verify_source, resume } = options;
+    let Options { root, selection: selected, destination, requested, verify_source, resume, estimate } = options;
     if selected.is_empty() {
         return Err(invalid("Select Android files or folders first."));
     }
@@ -303,7 +304,8 @@ pub(super) fn run(connection: &mut Transfer<'_>, options: Options<'_>) -> io::Re
             recover_files(connection, &mut snapshot, &folder, &manifest, &paths)?;
         }
         let reused = snapshot.entries.len();
-        connection.phase("Backing up", single.map(|(bytes, _)| bytes));
+        let total = if reused > 0 { None } else { single.map(|(bytes, _)| bytes).or(estimate) };
+        connection.phase(if method == Method::Direct { "Direct ADB backup" } else { "Backing up" }, total);
         match method {
             Method::Tar if reused > 0 => stream_remaining(connection, &mut snapshot, base, root, &paths)?,
             Method::Tar => stream(connection, &mut snapshot, base, root, &paths)?,
@@ -585,11 +587,8 @@ fn direct(
     let path = target
         .to_str()
         .ok_or_else(|| invalid("The Windows destination is not Unicode."))?;
-    connection.command(
-        &["pull", "-Z", source, path],
-        false,
-        |_, _, output, _, _| io::copy(output, &mut io::sink()).map(|_| ()),
-    )?;
+    connection.sync_file(&["pull", "-Z", source, path], bytes)?;
+    connection.phase("Hashing downloaded file", Some(bytes));
     let mut file = File::options().read(true).write(true).open(&target)?;
     let (actual, digest) = hash_copy(&mut file, &mut io::sink(), &mut vec![0; BUFFER], |size| {
         connection.check()?;

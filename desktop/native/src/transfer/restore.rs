@@ -558,6 +558,7 @@ impl<R: Read, F: FnMut(&[u8]) -> io::Result<()>> Read for Reader<R, F> {
 }
 
 fn direct(session: &mut Transfer<'_>, item: &mut Item, stage: &str) -> io::Result<()> {
+    session.phase("Hashing Windows source", Some(item.size));
     let (_, hash) = hash_copy(
         &mut File::open(&item.path)?,
         &mut io::sink(),
@@ -570,13 +571,8 @@ fn direct(session: &mut Transfer<'_>, item: &mut Item, stage: &str) -> io::Resul
         .to_str()
         .ok_or_else(|| invalid("The Windows source is not Unicode."))?;
     let target = format!("{stage}/{}", item.name);
-    session.command(
-        &["push", "-Z", path, &target],
-        false,
-        |_, _, output, _, _| io::copy(output, &mut io::sink()).map(|_| ()),
-    )?;
-    session.advance(usize::try_from(item.size).unwrap_or(usize::MAX));
-    Ok(())
+    session.phase("Direct ADB restore", Some(item.size));
+    session.sync_file(&["push", "-Z", path, &target], item.size)
 }
 
 fn store_digest(item: &mut Item, hash: String) -> io::Result<()> {

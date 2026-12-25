@@ -57,6 +57,7 @@ pub enum Job {
         destination: PathBuf,
         verify_source: bool,
         resume: bool,
+        estimate: Option<u64>,
     },
     Restore {
         source: PathBuf,
@@ -126,6 +127,7 @@ impl<'a> Transfer<'a> {
                 destination,
                 verify_source,
                 resume,
+                estimate,
             } => {
                 if root {
                     let caps = transfer
@@ -144,6 +146,7 @@ impl<'a> Transfer<'a> {
                     requested: method,
                     verify_source,
                     resume,
+                    estimate,
                 })
             }
             Job::Restore {
@@ -293,6 +296,38 @@ impl<'a> Transfer<'a> {
             Ok(bytes)
         })
     }
+
+    fn sync_file(&mut self, args: &[&str], total: u64) -> io::Result<()> {
+        self.command(args, false, |state, _, output, activity, started| {
+            let mut chunk = [0; 4096];
+            let mut prefix = Vec::with_capacity(16);
+            loop {
+                state.check()?;
+                let count = output.read(&mut chunk)?;
+                if count == 0 { return Ok(()); }
+                note(activity, started);
+                for byte in &chunk[..count] {
+                    if matches!(*byte, b'\r' | b'\n') {
+                        if let Some(percent) = sync_percent(&prefix) {
+                            let done = total.saturating_mul(u64::from(percent)) / 100;
+                            state.advance(done.saturating_sub(state.bytes) as usize);
+                        }
+                        prefix.clear();
+                    } else if prefix.len() < 16 {
+                        prefix.push(*byte);
+                    }
+                }
+            }
+        })?;
+        self.advance(total.saturating_sub(self.bytes) as usize);
+        Ok(())
+    }
+}
+
+fn sync_percent(prefix: &[u8]) -> Option<u8> {
+    let progress = std::str::from_utf8(prefix).ok()?.strip_prefix('[')?;
+    let (percent, _) = progress.split_once("%]")?;
+    percent.trim().parse::<u8>().ok().filter(|value| *value <= 100)
 }
 
 fn read_messages(mut input: impl Read) -> io::Result<String> {
@@ -399,5 +434,32 @@ mod tests {
             digest,
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn measures_equivalent_streaming_buffer_sizes() {
+        let fixture = vec![0x5a; 8 * 1024 * 1024];
+        let expected = format!("{:x}", Sha256::digest(&fixture));
+        for kib in [64, 256, 1024] {
+            let mut buffer = vec![0; kib * 1024];
+            let mut samples = [Duration::ZERO; 3];
+            for sample in &mut samples {
+                let started = Instant::now();
+                let (bytes, hash) = hash_copy(&mut fixture.as_slice(), &mut io::sink(), &mut buffer, |_| Ok(())).unwrap();
+                *sample = started.elapsed();
+                assert_eq!(bytes, fixture.len() as u64);
+                assert_eq!(hash, expected);
+            }
+            samples.sort_unstable();
+            writeln!(io::stdout().lock(), "Fenrir synthetic buffer check: {kib} KiB, median {:?} for 8 MiB + SHA-256", samples[1]).unwrap();
+        }
+    }
+
+    #[test]
+    fn direct_progress_accepts_only_adb_percent_prefixes() {
+        assert_eq!(sync_percent(b"[ 25%] file"), Some(25));
+        assert_eq!(sync_percent(b"[100%] file"), Some(100));
+        assert_eq!(sync_percent(b"[101%] file"), None);
+        assert_eq!(sync_percent(b"done [5%]"), None);
     }
 }
