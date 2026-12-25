@@ -38,19 +38,20 @@ Root is optional for TAR backup from primary shared storage. Restoration uses th
 
 ### Isolated USB or wireless test on Windows
 
-Select the POCO serial from **adb devices**. For wireless debugging, pair and connect through ADB first, then use the connected IP:port as the serial.
+Run this from the extracted portable Windows artifact. Select the POCO serial from **adb devices**. For wireless debugging, pair and connect through ADB first, then use the connected IP:port as the serial.
 
 ~~~powershell
+$fenrir = '.\workspace\fenrir-storage.exe'
 $serial = '<serial from adb devices>'
 $fixture = 'Download/Fenrir-test-' + [guid]::NewGuid().ToString('N')
 $source = "$fixture/Source/Camera"
 $destination = "$fixture/Restored"
 $backup = Join-Path $PWD ('fenrir-backup-' + [guid]::NewGuid().ToString('N'))
 adb -s $serial shell "mkdir -p '/storage/emulated/0/$source' '/storage/emulated/0/$destination' && printf 'Fenrir fixture\n' > '/storage/emulated/0/$source/sample.txt'"
-fenrir-storage backup --serial $serial --output $backup --select $source --verify-source
-fenrir-storage verify --output $backup
-fenrir-storage restore --serial $serial --output $backup --select $source --destination $destination --dry-run
-fenrir-storage restore --serial $serial --output $backup --select $source --destination $destination --verify-restored
+& $fenrir backup --serial $serial --output $backup --select $source --verify-source
+& $fenrir verify --output $backup
+& $fenrir restore --serial $serial --output $backup --select $source --destination $destination --dry-run
+& $fenrir restore --serial $serial --output $backup --select $source --destination $destination --verify-restored
 adb -s $serial shell "sha256sum '/storage/emulated/0/$source/sample.txt' '/storage/emulated/0/$destination/$source/sample.txt'"
 ~~~
 
