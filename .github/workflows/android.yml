@@ -33,6 +33,10 @@ on:
         description: Sign the optimized APK with the Fenrir Doctor release key
         type: boolean
         default: false
+      source_release_run:
+        description: Sign the unsigned APK from this successful Android release run ID
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -70,7 +74,7 @@ jobs:
   build:
     name: Android build
     needs: plan
-    if: needs.plan.outputs.android == 'true'
+    if: ${{ needs.plan.outputs.android == 'true' && !(inputs.profile == 'release' && inputs.sign_release && inputs.source_release_run != '') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
@@ -155,19 +159,45 @@ jobs:
   sign-release:
     name: Sign and verify release APK
     needs: build
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.profile == 'release' && inputs.sign_release && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/rust-rebuild') }}
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.profile == 'release' && inputs.sign_release && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/rust-rebuild') && (needs.build.result == 'success' || (needs.build.result == 'skipped' && inputs.source_release_run != '')) }}
     environment: android-release-signing
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      actions: read
     steps:
+      - name: Identify the validated unsigned APK
+        id: source
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RELEASE_RUN: ${{ inputs.source_release_run }}
+        run: |
+          source_run="$GITHUB_RUN_ID"
+          source_sha="$GITHUB_SHA"
+          if [[ -n "$SOURCE_RELEASE_RUN" ]]; then
+            [[ "$SOURCE_RELEASE_RUN" =~ ^[1-9][0-9]*$ ]]
+            source_run="$SOURCE_RELEASE_RUN"
+            metadata=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$source_run")
+            source_sha=$(jq -er --arg repo "$GITHUB_REPOSITORY" '
+              select(.status == "completed" and .conclusion == "success"
+                and .path == ".github/workflows/android.yml" and .head_repository.full_name == $repo
+                and (.head_branch == "main" or .head_branch == "rust-rebuild")
+                and .display_title == ("Android · release · " + .head_sha))
+              | .head_sha' <<< "$metadata")
+          fi
+          [[ "$source_sha" =~ ^[a-f0-9]{40}$ ]]
+          printf 'run_id=%s\nsha=%s\n' "$source_run" "$source_sha" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
         with:
           distribution: temurin
           java-version: '17.0.21+2'
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
-          name: Fenrir-Doctor-Android-release-${{ github.sha }}
+          name: Fenrir-Doctor-Android-release-${{ steps.source.outputs.sha }}
           path: ${{ runner.temp }}/unsigned-apk
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.source.outputs.run_id }}
       - name: Ensure pinned signing tools
         run: |
           if [[ ! -x "$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS/apksigner" ||
@@ -180,6 +210,8 @@ jobs:
           RELEASE_KEYSTORE: ${{ secrets.FENRIR_ANDROID_RELEASE_KEYSTORE }}
           RELEASE_PASSWORD: ${{ secrets.FENRIR_ANDROID_RELEASE_PASSWORD }}
           RELEASE_CERT_SHA256: ${{ vars.FENRIR_ANDROID_RELEASE_CERT_SHA256 }}
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          SOURCE_RUN: ${{ steps.source.outputs.run_id }}
         run: |
           if [[ -z "$RELEASE_KEYSTORE" || -z "$RELEASE_PASSWORD" || ! "$RELEASE_CERT_SHA256" =~ ^[a-f0-9]{64}$ ]]; then
             echo 'The release signing environment is incomplete.' >&2
@@ -192,7 +224,7 @@ jobs:
           mkdir -p "$output_dir"
           (
             cd "$source_dir"
-            grep -Fx "commit=$GITHUB_SHA" build.txt
+            grep -Fx "commit=$SOURCE_SHA" build.txt
             grep -Fx 'signing=release-unsigned' build.txt
             sha256sum --check --strict SHA256SUMS.txt
           )
@@ -212,12 +244,13 @@ jobs:
           test "$actual_sha" = "$RELEASE_CERT_SHA256"
           cp "$source_dir/LICENSE" "$output_dir/"
           cd "$output_dir"
-          printf 'commit=%s\nprofile=release\nsigning=release-signed\nsigner_sha256=%s\n' "$GITHUB_SHA" "$actual_sha" > build.txt
+          printf 'commit=%s\nprofile=release\nsigning=release-signed\nsigner_sha256=%s\nunsigned_run=%s\nsigning_workflow_commit=%s\n' \
+            "$SOURCE_SHA" "$actual_sha" "$SOURCE_RUN" "$GITHUB_SHA" > build.txt
           sha256sum "$filename" > SHA256SUMS.txt
       - name: Upload signed release APK
         uses: actions/upload-artifact@cf430e030ddbb5e0aacec4b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: Fenrir-Doctor-Android-release-signed-${{ github.sha }}
+          name: Fenrir-Doctor-Android-release-signed-${{ steps.source.outputs.sha }}
           path: ${{ runner.temp }}/signed-apk/
           if-no-files-found: error
           retention-days: 7
