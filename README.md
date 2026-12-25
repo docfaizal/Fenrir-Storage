@@ -4,7 +4,7 @@ Fenrir Desktop is a native Rust and egui application for selective Android backu
 
 ## Try the Windows browser
 
-1. With testing authorized, extract the `Fenrir-Desktop-Windows-x64` artifact for the intended commit. Use the official [ADB Platform Tools](https://developer.android.com/tools/releases/platform-tools) on PATH, set `FENRIR_ADB` to the full path to `adb.exe`, or place the official `platform-tools` folder beside `Fenrir.exe`.
+1. Download and extract the [Fenrir Desktop Windows x64 prerelease](https://github.com/docfaizal/Fenrir-Storage/releases/tag/fenrir-desktop-v0.3.0). For phone testing, use the official [ADB Platform Tools](https://developer.android.com/tools/releases/platform-tools) on PATH, set `FENRIR_ADB` to the full path to `adb.exe`, or place the official `platform-tools` folder beside `Fenrir.exe`.
 2. Start `Fenrir.exe` without a phone attached. Use **This PC**, the breadcrumb, or **Choose folder** in the Windows pane. Drag the center divider and scroll both panes independently. Double-click a directory name to enter it and use **Back** or **Up** to return.
 3. Connect an authorized test device. Accept the USB debugging prompt if needed and check the toolbar’s device name, Android version, transport and root status. **Device details** shows the raw model and serial, readable storage paths and TAR support. Root is optional. A denied or timed-out root prompt is not repeated in the same session.
 4. In a small synthetic directory, expand using a chevron, check a parent, then uncheck a child and confirm the parent shows a dash. Click **Size** to measure the selection. Exercise **All** and **Clear**, and check that Windows selection stays independent. **Settings** controls hidden items for each pane and interface scaling.

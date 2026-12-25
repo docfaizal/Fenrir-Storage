@@ -1,5 +1,10 @@
 # Fenrir Storage status
 
+## Fenrir Desktop Windows prerelease
+
+- [Fenrir Desktop 0.3.0 for Windows](https://github.com/docfaizal/Fenrir-Storage/releases/tag/fenrir-desktop-v0.3.0) contains the optimized x64 portable build from `a1960701b8bfa56c4131905a77fa2f05e8b95a05`. The ZIP is 2,982,903 bytes and its SHA-256 is `1ff045ef2ded5ef0201b0993bd255029fdab90f989b70e0f9ec6114907319f7a`. Its five files match the [validated Windows artifact](https://github.com/docfaizal/Fenrir-Storage/actions/runs/51791227860).
+- Windows browsing can be tested with the Android pane disconnected. Live USB and wireless transfers, interrupted-transfer recovery, timestamp checks and throughput measurement remain pending until an authorized phone is available. Android app development is paused following user feedback on usability and feature behavior.
+
 ## Fenrir Doctor signed prerelease
 
 - [Fenrir Doctor 0.3.0](https://github.com/docfaizal/Fenrir-Storage/releases/tag/fenrir-doctor-v0.3.0) contains the optimized, release-signed APK for Android 15 and newer. The tag points to source commit `a1960701b8bfa56c4131905a77fa2f05e8b95a05`. The [signing run](https://github.com/docfaizal/Fenrir-Storage/actions/runs/51793259156) aligned, signed and verified the exact unsigned APK from the [validated release build](https://github.com/docfaizal/Fenrir-Storage/actions/runs/51791227822).
